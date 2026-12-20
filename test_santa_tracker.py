@@ -5,6 +5,7 @@ import io
 import struct
 import unittest
 import uuid
+from pathlib import Path
 from unittest.mock import Mock, patch
 import xml.etree.ElementTree as ET
 import zipfile
@@ -73,6 +74,43 @@ def legacy_arrival(visit, uid=None):
 
 
 class IconTests(unittest.TestCase):
+    def test_iconset_archive_exactly_matches_embedded_artwork_and_paths(self):
+        archive = tracker.build_iconset_archive()
+        checked_in = Path(__file__).with_name("iconsets") / "santa-tracker-icons.zip"
+        with zipfile.ZipFile(io.BytesIO(archive)) as package, zipfile.ZipFile(checked_in) as shipped:
+            self.assertEqual(package.namelist(), shipped.namelist())
+            self.assertEqual(len(package.namelist()), 7)
+            manifest = ET.fromstring(package.read("iconset.xml"))
+            self.assertEqual(manifest.get("uid"), tracker.ICONSET_UID)
+            self.assertEqual(manifest.get("defaultGroup"), tracker.ICONSET_GROUP)
+            self.assertEqual({e.get("name") for e in manifest.findall("icon")}, set(tracker.icon_artwork()))
+            for name in package.namelist():
+                self.assertEqual(package.read(name), shipped.read(name))
+            for filename in tracker.icon_artwork():
+                path = tracker.custom_icon_path(filename, "iconset")
+                uid, entry = path.split("/", 1)
+                self.assertEqual(uid, tracker.ICONSET_UID)
+                self.assertEqual(package.read(entry), decode_icon(tracker.custom_icon_path(filename, "base64")))
+
+    def test_live_iconset_all_directions_and_delivery(self):
+        for bearing, direction in [(0, "north"), (90, "east"), (180, "south"), (270, "west"), (None, "south")]:
+            event = ET.fromstring(tracker.build_santa_cot(0, 0, 0, "Test", tracker.SANTA_UUID,
+                                                          bearing=bearing, icon_mode="iconset"))
+            self.assertEqual(event.find("detail/usericon").get("iconsetpath"),
+                             f"{tracker.ICONSET_UID}/Santa/santa-{direction}.png")
+            self.assertIsNone(event.find("detail/color"))
+        event = ET.fromstring(tracker.build_santa_cot(0, 0, 0, "Test", tracker.SANTA_UUID,
+                                                      delivering=True, icon_mode="iconset"))
+        self.assertEqual(event.find("detail/usericon").get("iconsetpath"),
+                         f"{tracker.ICONSET_UID}/Santa/santa-delivering.png")
+
+    def test_standard_santa_uses_native_cot_type_without_custom_icon(self):
+        for delivering in (False, True):
+            event = ET.fromstring(tracker.build_santa_cot(0, 0, 0, "Test", tracker.SANTA_UUID,
+                                                          delivering=delivering, icon_mode="standard"))
+            self.assertEqual(event.get("type"), "a-n-A-C")
+            self.assertIsNone(event.find("detail/usericon"))
+
     def test_approved_directional_santa_sprites_exact_png_bytes(self):
         expected = {
             "N": "77dea7a4a34011a484b467b7635aa8884483d3b5e81a4840b8ca75ac7dc6e29a",
@@ -111,6 +149,19 @@ class IconTests(unittest.TestCase):
 
 
 class DeliveryTests(unittest.TestCase):
+    def test_present_icon_modes_preserve_uid_counts_and_location(self):
+        visit = visits(3)[0]
+        events = [ET.fromstring(tracker.build_delivery_cot(visit, mode)) for mode in tracker.ICON_MODES]
+        for event in events:
+            self.assertEqual(event.get("uid"), visit["uid"])
+            self.assertEqual(event.findtext("detail/remarks"), events[0].findtext("detail/remarks"))
+            self.assertEqual(event.find("point").attrib, events[0].find("point").attrib)
+        self.assertEqual(events[1].find("detail/usericon").get("iconsetpath"),
+                         f"{tracker.ICONSET_UID}/Santa/present.png")
+        self.assertEqual(events[1].find("detail/color").get("argb"), "-1")
+        self.assertEqual(events[2].find("detail/usericon").get("iconsetpath"), tracker.STOCK_ICON_PATH)
+        self.assertEqual(events[2].find("detail/color").get("argb"), "-16711936")
+
     def test_only_completed_stops_and_completed_cumulative_deltas(self):
         self.assertEqual(visits(1.99), [])
         self.assertEqual(visits(2), [])
@@ -188,6 +239,17 @@ class MissionPublisherTests(unittest.TestCase):
 
     def scoped_uid(self, visit):
         return "SANTA-VISIT-" + str(uuid.uuid5(self.guid, visit["uid"]))
+
+    def test_mission_updates_use_selected_icon_mode(self):
+        for mode in ("iconset", "standard"):
+            publisher = tracker.MissionPublisher("https://tak.example.com:8443", "Santa 2026",
+                                                 self.session, False, icon_mode=mode)
+            publisher.sync(self.completed)
+            events = read_package(self.session.put.call_args.kwargs["data"])
+            expected = f"{tracker.ICONSET_UID}/Santa/present.png" if mode == "iconset" else tracker.STOCK_ICON_PATH
+            self.assertEqual(len(events), 2)
+            for event in events:
+                self.assertEqual(event.find("detail/usericon").get("iconsetpath"), expected)
 
     def test_rest_upload_and_restart_backfill(self):
         existing = tracker.build_delivery_cot(self.completed[0])
@@ -464,6 +526,24 @@ class MissionPublisherTests(unittest.TestCase):
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_icon_mode_cli_default_and_explicit_modes(self):
+        base = ["santa_tracker.py", "--mode", "tcp", "--host", "tak.example.com"]
+        with patch("sys.argv", base):
+            self.assertEqual(tracker.parse_args().icon_mode, "base64")
+        for mode in tracker.ICON_MODES:
+            with patch("sys.argv", base + ["--icon-mode", mode]):
+                self.assertEqual(tracker.parse_args().icon_mode, mode)
+        with patch("sys.argv", base + ["--icon-mode", "invalid"]), self.assertRaises(SystemExit):
+            tracker.parse_args()
+
+    def test_export_iconset_exits_without_connecting(self):
+        with patch("sys.argv", ["santa_tracker.py", "--export-iconset", "test.zip"]), \
+                patch.object(Path, "write_bytes") as write, \
+                patch.object(tracker, "build_sender_from_args") as sender:
+            tracker.main()
+        write.assert_called_once_with(tracker.build_iconset_archive())
+        sender.assert_not_called()
+
     def test_separate_stream_and_api_ports(self):
         with patch("sys.argv", ["santa_tracker.py", "--mode", "tcp", "--host", "tak.example.com",
                                 "--port", "8095", "--mission", "Santa 2026", "--p12file", "client.p12"]):
@@ -496,8 +576,8 @@ class ConfigurationTests(unittest.TestCase):
 
 
 class LiveTests(unittest.TestCase):
-    def run_tick(self, minutes, mission=None, offset=0, state=None):
-        args = argparse.Namespace(time_offset=offset, verbose=False, interval=10)
+    def run_tick(self, minutes, mission=None, offset=0, state=None, icon_mode="base64"):
+        args = argparse.Namespace(time_offset=offset, verbose=False, interval=10, icon_mode=icon_mode)
         now = TAKEOFF + minutes * MINUTE
         info = {"now": now - offset * 1000, "takeoff": TAKEOFF, "duration": 7 * MINUTE}
         position = tracker.santa_pos_from_route({"destinations": ROUTE}, now, TAKEOFF)
@@ -505,6 +585,24 @@ class LiveTests(unittest.TestCase):
         with patch.object(tracker, "get_santa_location_and_route", return_value=(*position, ROUTE, info)):
             tracker.run_once(sender, args, mission, state)
         return [ET.fromstring(c.args[0]) for c in sender.send.call_args_list]
+
+    def test_live_ticks_use_icon_mode_without_changing_destination_pin(self):
+        for mode in ("iconset", "standard"):
+            mission = Mock()
+            state = {}
+            arrived = self.run_tick(2.5, mission, state=state, icon_mode=mode)
+            departed = self.run_tick(3, mission, state=state, icon_mode=mode)
+            for events, filename in ((arrived, "santa-delivering.png"), (departed, "santa-east.png")):
+                custom = events[0].find("detail/usericon")
+                if mode == "iconset":
+                    self.assertEqual(custom.get("iconsetpath"), f"{tracker.ICONSET_UID}/Santa/{filename}")
+                else:
+                    self.assertIsNone(custom)
+                self.assertEqual(events[1].find("detail/usericon").get("iconsetpath"), tracker.STOCK_ICON_PATH)
+            self.assertEqual(arrived[1].find("detail/color").get("argb"), "-256")
+            self.assertEqual(departed[1].find("detail/color").get("argb"), "-65536")
+            self.assertEqual(mission.sync.call_args_list[0].args[0], [])
+            self.assertEqual(mission.sync.call_args_list[1].args[0], visits(3))
 
     def test_live_only_three_fixed_uids_and_no_counts(self):
         mission = Mock()

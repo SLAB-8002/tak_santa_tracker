@@ -41,10 +41,54 @@ sprite is used when no bearing is available, including before takeoff.
 During a delivery, the live `SANTA` icon becomes the embedded 48x48
 transparent Santa-and-chimney PNG and its remarks say Delivering toys.
 At departure the same live UID switches back to the directional sleigh.
-Icons are transmitted in the CoT `usericon` detail using a URL-safe
-`base64://` path. No image files or installed icon set are needed.
+By default icons are transmitted in the CoT `usericon` detail using a
+URL-safe `base64://` path. No image files or installed icon set are
+needed in this mode.
 Santa's CoT does not declare a team (`__group`) or an explicit tint
 (`color`), so clients can render the sprite in its original colors.
+
+### Icon compatibility modes
+
+Choose `--icon-mode` for both the live Santa marker and completed mission
+delivery markers. The red/yellow destination pin, R&B, UIDs, and delivery
+timing are identical in every mode.
+
+| Mode | Live Santa | Completed deliveries | Client setup |
+| --- | --- | --- | --- |
+| `base64` (default) | Embedded directional and chimney PNGs | Embedded present PNG | None |
+| `iconset` | References the installed Santa Tracker iconset | References the installed present PNG | Import the ZIP into each client |
+| `standard` | Native CoT symbol (no custom icon) | Stock green marker | None |
+
+Clients without embedded Base64 support (observed in WinTAK and CloudTAK)
+can try the installed iconset or standard mode. The same CoT is sent to
+all clients; the tracker cannot automatically detect their rendering
+capabilities. An iconset reference may also fail to display on a client
+that has not imported the iconset.
+
+Download [santa-tracker-icons.zip](iconsets/santa-tracker-icons.zip) and
+import the ZIP without extracting or repacking it. It contains a root
+`iconset.xml` manifest and six PNGs under the `Santa/` group. The iconset
+uses the stable UUID `fda050be-1a73-5029-85f3-6369641e3765`.
+
+- WinTAK: import the ZIP in the Iconset Manager.
+- ATAK: import the ZIP using Import Manager.
+- CloudTAK: use Iconsets → ZIP upload.
+- TAKX: try its iconset import workflow if available.
+
+Then append `--icon-mode iconset` to your usual tracker command.
+If a client retains an older icon for the live Santa UID, remove the
+stale map item locally or let it expire before retesting. Use a fresh
+mission name when switching modes during tests: existing confirmed
+delivery markers are not rewritten just to change their appearance.
+Actual rendering of the installed iconset needs client validation.
+
+To generate a fresh copy of the iconset from the embedded artwork:
+
+```bash
+python3 santa_tracker.py --export-iconset santa-tracker-icons.zip
+```
+
+Exporting does not start the live broadcaster or contact TAK Server.
 
 ### Optional mission history
 
@@ -219,6 +263,7 @@ You will be asked to choose:
 - Update interval (seconds)
 - Network details (host, port, bind IP, etc.)
 - Playback time offset
+- Icon mode (Base64, installed iconset, or standard TAK symbols)
 - Optional mission name, group for creation, HTTPS API origin and client certificate
 
 This is useful for quick testing or one-off runs.
@@ -229,7 +274,7 @@ This is useful for quick testing or one-off runs.
 
 #### Full usage
 ```bash
-usage: santa_tracker.py [-h] [--interval INTERVAL] [--once] [--quiet] [--mode {udp-mcast,tcp,tls}] [--bind BIND] [--mcast MCAST] [--iface IFACE] [--port PORT] [--host HOST] [--cafile CAFILE] [--certfile CERTFILE] [--keyfile KEYFILE]
+usage: santa_tracker.py [-h] [--interval INTERVAL] [--once] [--quiet] [--icon-mode {base64,iconset,standard}] [--export-iconset ZIP] [--mode {udp-mcast,tcp,tls}] [--bind BIND] [--mcast MCAST] [--iface IFACE] [--port PORT] [--host HOST] [--cafile CAFILE] [--certfile CERTFILE] [--keyfile KEYFILE]
                         [--insecure] [--p12file P12FILE] [--p12pass P12PASS] [--time_offset TIME_OFFSET] [--mission MISSION] [--mission-url MISSION_URL] [--mission-group MISSION_GROUP]
 
 Google Santa Tracker -> CoT broadcaster (UDP/TCP/TLS)
@@ -239,6 +284,11 @@ options:
   --interval INTERVAL   Update interval in seconds (default: 10)
   --once                Run one iteration and exit
   --quiet               Less console output
+  --icon-mode {base64,iconset,standard}
+                        Icon rendering: embedded Base64 (default), installed
+                        iconset, or stock TAK symbols
+  --export-iconset ZIP  Export the Santa Tracker iconset ZIP and exit without
+                        broadcasting
   --mode {udp-mcast,tcp,tls}
                         Output mode
   --bind BIND           Local bind IP (optional)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from contextlib import ExitStack
 from getpass import getpass
 from io import BytesIO
@@ -37,6 +38,12 @@ DEFAULT_PORT = 6969
 SANTA_UUID = "SANTA"
 NEXT_UUID = "SANTA-NEXT"
 RB_UUID = "SANTA-RB"
+
+# Stable ID shared by every client importing the Santa Tracker iconset ZIP.
+ICONSET_UID = "fda050be-1a73-5029-85f3-6369641e3765"
+ICONSET_GROUP = "Santa"
+STOCK_ICON_PATH = "ad78aafb-83a6-4c07-b2b9-a897a8b6a38f/Markers/wht-circle.png"
+ICON_MODES = ("base64", "iconset", "standard")
 
 # Approved coordinated 64x64 transparent directional Santa sleigh sprites.
 SANTA_ICON_N = (
@@ -997,18 +1004,67 @@ def tak_icon_b64(icon_b64):
     return payload.replace("+", "-").replace("/", "_").rstrip("=")
 
 
-def santa_icon_for_bearing(bearing):
-    """Four cardinal sprites, with the original pre-flight south-facing icon."""
+def santa_direction_for_bearing(bearing):
+    """Select a cardinal direction, defaulting to south before takeoff."""
     if bearing is None:
-        return SANTA_ICON_S
+        return "south"
     bearing %= 360
     if 45 <= bearing < 135:
-        return SANTA_ICON_E
+        return "east"
     if 135 <= bearing < 225:
-        return SANTA_ICON_S
+        return "south"
     if 225 <= bearing < 315:
-        return SANTA_ICON_W
-    return SANTA_ICON_N
+        return "west"
+    return "north"
+
+
+def icon_artwork():
+    return {
+        "santa-north.png": SANTA_ICON_N,
+        "santa-south.png": SANTA_ICON_S,
+        "santa-east.png": SANTA_ICON_E,
+        "santa-west.png": SANTA_ICON_W,
+        "santa-delivering.png": DELIVERING_ICON,
+        "present.png": PRESENT_ICON,
+    }
+
+
+def santa_icon_for_bearing(bearing):
+    return icon_artwork()[f"santa-{santa_direction_for_bearing(bearing)}.png"]
+
+
+def custom_icon_path(filename, icon_mode):
+    if icon_mode == "base64":
+        return "base64://" + tak_icon_b64(icon_artwork()[filename])
+    if icon_mode == "iconset":
+        return f"{ICONSET_UID}/{ICONSET_GROUP}/{filename}"
+    if icon_mode == "standard":
+        return None
+    raise ValueError(f"Unknown icon mode: {icon_mode}")
+
+
+def build_iconset_archive():
+    """Build the importable iconset from the exact embedded PNG bytes."""
+    icons = icon_artwork()
+    manifest = ET.Element("iconset", {
+        "name": "Santa Tracker", "uid": ICONSET_UID, "defaultGroup": ICONSET_GROUP,
+        "skipResize": "true", "version": "1",
+    })
+    for filename in icons:
+        ET.SubElement(manifest, "icon", {"name": filename})
+    buffer = BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as package:
+        # Fixed ZIP metadata keeps repeated exports reproducible.
+        def write(name, contents):
+            entry = zipfile.ZipInfo(name)
+            entry.compress_type = zipfile.ZIP_DEFLATED
+            package.writestr(entry, contents)
+        write("iconset.xml", ET.tostring(manifest, encoding="utf-8", xml_declaration=True))
+        for filename, encoded in icons.items():
+            payload = tak_icon_b64(encoded)
+            png = base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
+            write(f"{ICONSET_GROUP}/{filename}", png)
+    return buffer.getvalue()
 
 def haversine_m(lat1, lon1, lat2, lon2) -> float:
     R = 6371000.0
@@ -1314,7 +1370,7 @@ def visited_deliveries(destinations, now_ms, takeoff_ms):
         }
 
 
-def build_delivery_cot(visit):
+def build_delivery_cot(visit, icon_mode="base64"):
     """Build a durable, mission-only delivery marker, not a live GOTO."""
     if not visit["complete"]:
         raise ValueError("Only completed deliveries belong in the mission")
@@ -1334,10 +1390,11 @@ def build_delivery_cot(visit):
     detail = ET.SubElement(event, "detail")
     name = ", ".join(filter(None, [visit["name"], visit["region"]]))
     ET.SubElement(detail, "contact", {"callsign": name})
-    # White tint preserves the full-color present icon.
-    ET.SubElement(detail, "color", {"argb": "-1"})
+    # White preserves custom artwork; use a stock green pin in standard mode.
+    icon_path = custom_icon_path("present.png", icon_mode)
+    ET.SubElement(detail, "color", {"argb": "-1" if icon_path else "-16711936"})
     ET.SubElement(detail, "usericon", {
-        "iconsetpath": "base64://" + tak_icon_b64(PRESENT_ICON)
+        "iconsetpath": icon_path or STOCK_ICON_PATH
     })
     remarks = (
         "Status: Delivery Complete\n"
@@ -1350,7 +1407,7 @@ def build_delivery_cot(visit):
     return ET.tostring(event, encoding="utf-8", xml_declaration=True)
 
 
-def build_delivery_package(visits):
+def build_delivery_package(visits, icon_mode="base64"):
     """TAK mission package ZIP containing one .cot per new or updated stop."""
     manifest = ET.Element("MissionPackageManifest", {"version": "2"})
     config = ET.SubElement(manifest, "Configuration")
@@ -1363,7 +1420,7 @@ def build_delivery_package(visits):
             filename = f"{visit['uid']}.cot"
             item = ET.SubElement(contents, "Content", {"zipEntry": filename, "ignore": "false"})
             ET.SubElement(item, "Parameter", {"name": "uid", "value": visit["uid"]})
-            package.writestr(filename, build_delivery_cot(visit))
+            package.writestr(filename, build_delivery_cot(visit, icon_mode))
         package.writestr("MANIFEST/manifest.xml", ET.tostring(manifest, encoding="utf-8", xml_declaration=True))
     return buffer.getvalue()
 
@@ -1375,13 +1432,14 @@ class MissionPublisher:
     the UID; stable UIDs and stage-specific retries handle restarts and
     ambiguous responses without suppressing a departure update.
     """
-    def __init__(self, base_url, name, session, verbose=True, retry_seconds=30, groups=None):
+    def __init__(self, base_url, name, session, verbose=True, retry_seconds=30, groups=None, icon_mode="base64"):
         self.name = name
         self.url = base_url.rstrip("/") + "/Marti/api/missions/" + quote(name, safe="")
         self.session = session
         self.verbose = verbose
         self.retry_seconds = retry_seconds
         self.groups = list(groups) if groups else ["Santa"]
+        self.icon_mode = icon_mode
         self.initialized = False
         self.token = None
         self.mission_guid = None
@@ -1558,7 +1616,7 @@ class MissionPublisher:
                    and now - self.attempted.get(self.visit_key(v), float("-inf")) >= self.retry_seconds]
         if not pending:
             return
-        payload = build_delivery_package(pending)
+        payload = build_delivery_package(pending, self.icon_mode)
         # Record attempt before sending: a timeout may mean the write succeeded.
         for visit in pending:
             self.attempted[self.visit_key(visit)] = now
@@ -1585,13 +1643,15 @@ def open_mission_publisher(args, stack):
         session.cert = (cert, key)
     else:
         session.cert = (args.certfile, args.keyfile) if args.keyfile else args.certfile
-    return MissionPublisher(args.mission_url, args.mission, session, args.verbose, groups=args.mission_group)
+    return MissionPublisher(args.mission_url, args.mission, session, args.verbose,
+                            groups=args.mission_group, icon_mode=args.icon_mode)
 
 # ---------------------------------------------------------------------------
 # CoT builders (kept as your working versions)
 # ---------------------------------------------------------------------------
 
-def build_santa_cot(lat, lon, hae_m, next_display, uid, stale_minutes=5, bearing=None, delivering=False):
+def build_santa_cot(lat, lon, hae_m, next_display, uid, stale_minutes=5, bearing=None,
+                    delivering=False, icon_mode="base64"):
     now = datetime.now(timezone.utc)
     time_str = iso_z(now)
     stale = iso_z(now + timedelta(minutes=stale_minutes))
@@ -1620,9 +1680,10 @@ def build_santa_cot(lat, lon, hae_m, next_display, uid, stale_minutes=5, bearing
     # custom full-color sprite on some clients (e.g. CloudTAK).
     ET.SubElement(detail, "contact", {"callsign": "SANTA"})
 
-    icon = DELIVERING_ICON if delivering else santa_icon_for_bearing(bearing)
-    if icon:
-        ET.SubElement(detail, "usericon", {"iconsetpath": "base64://" + tak_icon_b64(icon)})
+    filename = "santa-delivering.png" if delivering else f"santa-{santa_direction_for_bearing(bearing)}.png"
+    icon_path = custom_icon_path(filename, icon_mode)
+    if icon_path:
+        ET.SubElement(detail, "usericon", {"iconsetpath": icon_path})
 
     remarks = ET.SubElement(detail, "remarks")
     remarks.text = f"Delivering toys: {next_display}" if delivering else f"Next: {next_display}"
@@ -1671,7 +1732,7 @@ def build_goto_cot(dest_info, uid, stale_minutes=1, delivering=False):
     remarks = ET.SubElement(detail, "remarks")
     remarks.text = f"Santa is delivering toys here: {label}" if delivering else f"Santa's next destination: {label}"
     ET.SubElement(detail, "usericon", {
-        "iconsetpath": "ad78aafb-83a6-4c07-b2b9-a897a8b6a38f/Markers/wht-circle.png"
+        "iconsetpath": STOCK_ICON_PATH
     })
 
     return ET.tostring(event, encoding="utf-8", xml_declaration=True).decode("utf-8")
@@ -1829,7 +1890,7 @@ def run_once(sender: SenderBase, args, mission=None, state=None):
         if slant_range > 0.01:
             bearing = next_bearing
     sender.send(build_santa_cot(lat, lon, hae_m, next_display, uid=SANTA_UUID,
-                                bearing=bearing, delivering=delivering))
+                                bearing=bearing, delivering=delivering, icon_mode=args.icon_mode))
     if args.verbose:
         print(f"[Santa] {lat:.6f},{lon:.6f} {'delivering' if delivering else 'next'}={next_display}")
 
@@ -1865,7 +1926,7 @@ def run_once(sender: SenderBase, args, mission=None, state=None):
     return True
 
 
-def prompt_runtime_config() -> argparse.Namespace:
+def prompt_runtime_config(default_icon_mode="base64") -> argparse.Namespace:
     print("No --mode specified. Configure output:\n")
     print("1) UDP Multicast")
     print("2) TCP (unencrypted)")
@@ -1879,6 +1940,7 @@ def prompt_runtime_config() -> argparse.Namespace:
     ns.interval = interval
     ns.once = False
     ns.verbose = True
+    ns.icon_mode = input(f"Icon mode (base64/iconset/standard) [{default_icon_mode}]: ").strip().lower() or default_icon_mode
     ns.time_offset = int(input("Playback time offset seconds [0]: ").strip() or "0")
     ns.mission = None
     ns.mission_url = None
@@ -1981,6 +2043,8 @@ def prompt_runtime_config() -> argparse.Namespace:
 
 
 def validate_config(args):
+    if args.icon_mode not in ICON_MODES:
+        raise SystemExit("--icon-mode must be base64, iconset, or standard")
     if not math.isfinite(args.interval) or args.interval <= 0:
         raise SystemExit("--interval must be positive")
     if args.keyfile and not args.certfile:
@@ -2052,6 +2116,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--interval", type=float, default=10.0, help="Update interval in seconds (default: 10)")
     p.add_argument("--once", action="store_true", help="Run one iteration and exit")
     p.add_argument("--quiet", action="store_true", help="Less console output")
+    p.add_argument("--icon-mode", choices=ICON_MODES, default="base64",
+                   help="Icon rendering: embedded Base64 (default), installed iconset, or stock TAK symbols")
+    p.add_argument("--export-iconset", metavar="ZIP", type=Path,
+                   help="Export the Santa Tracker iconset ZIP and exit without broadcasting")
 
     p.add_argument("--mode", choices=["udp-mcast", "tcp", "tls"], help="Output mode")
     p.add_argument("--bind", help="Local bind IP (optional)")
@@ -2077,7 +2145,10 @@ def parse_args() -> argparse.Namespace:
 
     args = p.parse_args()
     args.verbose = (not args.quiet)
-    if args.mode:
+    if args.export_iconset is not None:
+        if args.mode or args.mission or args.mission_url or args.mission_group:
+            p.error("--export-iconset is a standalone operation")
+    elif args.mode:
         validate_config(args)
     elif args.mission or args.mission_url or args.mission_group:
         p.error("Mission options require --mode, or configure mission history interactively")
@@ -2086,13 +2157,17 @@ def parse_args() -> argparse.Namespace:
 
 def main():
     args = parse_args()
+    if args.export_iconset is not None:
+        args.export_iconset.write_bytes(build_iconset_archive())
+        print(f"Exported Santa Tracker iconset: {args.export_iconset}")
+        return
     if not args.mode:
-        args = prompt_runtime_config()
+        args = prompt_runtime_config(args.icon_mode)
 
     sender = build_sender_from_args(args)
 
     if args.verbose:
-        print(f"Running every {args.interval:.1f}s via mode={args.mode}. Ctrl+C to stop.")
+        print(f"Running every {args.interval:.1f}s via mode={args.mode}, icons={args.icon_mode}. Ctrl+C to stop.")
 
     with ExitStack() as stack:
         mission = open_mission_publisher(args, stack)
