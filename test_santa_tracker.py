@@ -88,6 +88,14 @@ class IconTests(unittest.TestCase):
         self.assertEqual(struct.unpack("!2I", png[16:24]), (32, 32))
         self.assertEqual(png[25], 6)  # PNG RGBA color type
 
+    def test_delivering_icon_matches_approved_48x48_rgba_png(self):
+        png = decode_icon("base64://" + tracker.tak_icon_b64(tracker.DELIVERING_ICON))
+        self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(struct.unpack("!2I", png[16:24]), (48, 48))
+        self.assertEqual(png[25], 6)
+        self.assertEqual(hashlib.sha256(png).hexdigest(),
+                         "32f70052673764d58b5aaf208706af883c8287f6431622692d16dc31d5c593c5")
+
 
 class DeliveryTests(unittest.TestCase):
     def test_arrived_stops_and_completed_cumulative_deltas(self):
@@ -130,9 +138,10 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(arrival.get("start"), departure.get("start"))
         self.assertEqual(arrival.get("time"), arrival.get("start"))
         self.assertLess(arrival.get("time"), departure.get("time"))
-        self.assertEqual(arrival.find("detail/color").get("argb"), "-256")
+        self.assertEqual(arrival.find("detail/color").get("argb"), "-1")
         self.assertEqual(departure.find("detail/color").get("argb"), "-1")
-        self.assertFalse(arrival.find("detail/usericon").get("iconsetpath").startswith("base64://"))
+        self.assertEqual(arrival.find("detail/usericon").get("iconsetpath"),
+                         "base64://" + tracker.tak_icon_b64(tracker.DELIVERING_ICON))
         self.assertEqual(departure.find("detail/usericon").get("iconsetpath"),
                          "base64://" + tracker.tak_icon_b64(tracker.PRESENT_ICON))
         self.assertIn("Status: Delivering Toys", arrival.findtext("detail/remarks"))

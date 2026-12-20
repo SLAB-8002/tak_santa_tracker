@@ -61,8 +61,9 @@ client certificate and `SANTA` UID after restart.
 
 Visited delivery stops are published exclusively to that mission, even
 when the live stream uses multicast or unencrypted TCP. On arrival, the
-tracker creates a yellow marker with `Status: Delivering Toys` and the
-arrival time. It does not publish final counts while Santa is on the ground.
+tracker creates a Santa-delivering-toys-down-a-chimney marker (an embedded
+48x48 transparent PNG) with `Status: Delivering Toys` and the arrival time.
+It does not publish final counts while Santa is on the ground.
 At departure, the tracker updates the **same UID** to a red-and-gold
 present icon (an embedded 32x32 transparent PNG) with
 `Status: Delivery Complete` and:
@@ -323,4 +324,4 @@ On Ctrl+C, the tracker force-deletes the next destination marker and R&B arrow. 
 python3 -m unittest -v test_santa_tracker
 ```
 
-The tests use synthetic route data and mocked TAK Server responses to exercise arrival/departure timing, per-stop counts, mission creation, owner-token recovery, mission ZIP payloads, mission-scoped UIDs, partial readback, restart backfill, phase-specific retries, embedded icon encoding/direction and live CoT isolation. To validate on a real server, subscribe one TAK client to a test mission and leave a second client unsubscribed. Both should receive only the current live track (with Santa facing the next destination), next destination, and R&B. At an unvisited stop, verify that mission subscribers see a yellow arrival marker, then that the same marker becomes a present icon with the final counts on departure. Restart during a stop and verify that the arrival marker and the completed marker share a single UID, with no duplicate pin or premature final count. Repeat the same mid-flight test in another mission; verify that all expected markers are confirmed by the readback log before testing the clients' download behavior. Confirm custom icon rendering in your TAK clients before relying on it.
+The tests use synthetic route data and mocked TAK Server responses to exercise arrival/departure timing, per-stop counts, mission creation, owner-token recovery, mission ZIP payloads, mission-scoped UIDs, partial readback, restart backfill, phase-specific retries, embedded icon encoding/direction and live CoT isolation. To validate on a real server, subscribe one TAK client to a test mission and leave a second client unsubscribed. Both should receive only the current live track (with Santa facing the next destination), next destination, and R&B. At an unvisited stop, verify that mission subscribers see the Santa-and-chimney arrival marker, then that the same marker becomes a present icon with the final counts on departure. Restart during a stop and verify that the arrival marker and the completed marker share a single UID, with no duplicate pin or premature final count. Repeat the same mid-flight test in another mission; verify that all expected markers are confirmed by the readback log before testing the clients' download behavior. Confirm custom icon rendering in your TAK clients before relying on it.
