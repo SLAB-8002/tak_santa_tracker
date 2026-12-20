@@ -35,10 +35,11 @@ def visits(minutes, route=ROUTE, takeoff=TAKEOFF):
     return list(tracker.completed_deliveries(route, takeoff + minutes * MINUTE, takeoff))
 
 
-def response(xml=b"<events/>", status=200):
+def response(xml=b"<events/>", status=200, json_data=None):
     r = Mock()
     r.content = xml
     r.status_code = status
+    r.json.return_value = json_data
     if status >= 400:
         r.raise_for_status.side_effect = requests.HTTPError(str(status))
     return r
@@ -91,6 +92,8 @@ class MissionPublisherTests(unittest.TestCase):
     def setUp(self):
         self.session = Mock()
         self.session.get.return_value = response()
+        self.session.get.side_effect = lambda url, **kw: (
+            response(status=404) if url.endswith("/subscription") else self.session.get.return_value)
         self.session.put.return_value = response()
         self.publisher = tracker.MissionPublisher("https://tak.example.com:8443", "Santa 2026", self.session, False)
         self.completed = visits(5)
@@ -135,11 +138,116 @@ class MissionPublisherTests(unittest.TestCase):
                          [e.get("uid") for e in read_package(self.session.put.call_args.kwargs["data"])])
 
     def test_bad_readback_never_uploads(self):
-        for r in (response(b"<html/>"), response(status=403), response(status=302)):
+        for r in (response(b"<html/>"), response(status=401), response(status=403), response(status=302)):
             self.session.get.return_value = r
             with self.assertRaises((ValueError, RuntimeError, requests.HTTPError)):
                 self.publisher.sync(self.completed)
         self.session.put.assert_not_called()
+
+    def test_create_preflight_and_upload_with_owner_token(self):
+        self.session.get.side_effect = [
+            response(status=404), response(status=404), response(),
+            response(),
+        ]
+        self.session.put.side_effect = [
+            response(json_data={"data": [{"name": "Santa 2026", "token": "owner-token"}]}),
+            response(),
+        ]
+        self.publisher.sync([])
+        self.assertTrue(self.publisher.initialized)
+        create = self.session.put.call_args
+        self.assertEqual(create.args[0], self.publisher.url)
+        self.assertEqual(create.kwargs["params"], {
+            "creatorUid": "SANTA", "group": ["Santa"],
+            "description": "Santa Tracker delivery history",
+            "defaultRole": "MISSION_READONLY_SUBSCRIBER",
+        })
+        self.assertEqual(self.session.get.call_args.kwargs["headers"],
+                         {"MissionAuthorization": "Bearer owner-token"})
+        self.publisher.sync([])
+        self.session.put.assert_called_once()
+        self.publisher.sync(self.completed)
+        self.assertEqual(self.session.put.call_count, 2)
+        upload = self.session.put.call_args
+        self.assertTrue(upload.args[0].endswith("/contents/missionpackage"))
+        self.assertEqual(upload.kwargs["headers"]["MissionAuthorization"], "Bearer owner-token")
+
+    def test_existing_mission_recovers_token_without_create(self):
+        self.session.get.side_effect = [
+            response(json_data={"data": {"token": "recovered-token"}}),
+            response(),
+        ]
+        self.publisher.sync(self.completed)
+        self.session.put.assert_called_once()
+        call = self.session.put.call_args
+        self.assertTrue(call.args[0].endswith("/contents/missionpackage"))
+        self.assertEqual(call.kwargs["headers"]["MissionAuthorization"], "Bearer recovered-token")
+
+    def test_create_conflict_checks_existing_without_second_create(self):
+        self.session.get.side_effect = [
+            response(status=404), response(status=404),
+            response(json_data={"data": {"token": "recovered-token"}}), response(),
+        ]
+        self.session.put.return_value = response(status=409)
+        self.publisher.sync([])
+        self.session.put.assert_called_once()
+        self.assertTrue(self.publisher.initialized)
+        self.assertEqual(self.publisher.token, "recovered-token")
+
+    def test_gone_mission_uses_configured_group(self):
+        self.publisher.groups = ["Christmas", "Family"]
+        self.session.get.side_effect = [response(status=410), response(status=410), response()]
+        self.session.put.return_value = response(json_data={"data": [
+            {"name": "Santa 2026", "token": "owner-token"}
+        ]})
+        self.publisher.sync([])
+        self.assertEqual(self.session.put.call_args.kwargs["params"]["group"], ["Christmas", "Family"])
+
+    def test_creation_timeout_recovers_without_creating_twice(self):
+        self.session.get.side_effect = [
+            response(status=404), response(status=404),
+            response(json_data={"data": {"token": "recovered-token"}}), response(),
+        ]
+        self.session.put.side_effect = requests.Timeout()
+        with self.assertRaises(requests.Timeout):
+            self.publisher.sync([])
+        self.assertFalse(self.publisher.initialized)
+        self.publisher.sync([])
+        self.assertTrue(self.publisher.initialized)
+        self.session.put.assert_called_once()
+
+    def test_auth_error_never_creates_mission(self):
+        self.session.get.side_effect = [response(status=403)]
+        with self.assertRaises(requests.HTTPError):
+            self.publisher.sync([])
+        self.session.put.assert_not_called()
+
+    def test_existing_subscription_but_missing_cot_does_not_create(self):
+        self.session.get.side_effect = [
+            response(json_data={"data": {"token": "existing-token"}}),
+            response(status=404),
+        ]
+        with self.assertRaises(requests.HTTPError):
+            self.publisher.sync([])
+        self.session.put.assert_not_called()
+
+    def test_creation_failure_does_not_upload_delivery_package(self):
+        self.session.get.side_effect = [response(status=404), response(status=404)]
+        self.session.put.return_value = response(status=403)
+        with self.assertRaises(requests.HTTPError):
+            self.publisher.sync(self.completed)
+        self.session.put.assert_called_once()
+        self.assertEqual(self.session.put.call_args.args[0], self.publisher.url)
+        self.assertFalse(self.publisher.initialized)
+
+    def test_invalid_creation_response_does_not_upload(self):
+        self.session.get.side_effect = [response(status=404), response(status=404)]
+        self.session.put.return_value = response(json_data={"data": []})
+        with self.assertRaises(ValueError):
+            self.publisher.sync(self.completed)
+        self.session.put.assert_called_once()
+        self.assertFalse(self.publisher.initialized)
+
 
 
 class ConfigurationTests(unittest.TestCase):
@@ -155,6 +263,14 @@ class ConfigurationTests(unittest.TestCase):
         for tail in ([], ["--certfile", "client.pem", "--mission-url", "http://tak.example.com"]):
             with patch("sys.argv", base + tail), self.assertRaises(SystemExit):
                 tracker.parse_args()
+
+    def test_explicit_mission_groups_and_missing_mission_validation(self):
+        base = ["santa_tracker.py", "--mode", "tcp", "--host", "tak.example.com", "--certfile", "client.pem"]
+        groups = ["--mission-group", "Santa", "--mission-group", "Family"]
+        with patch("sys.argv", base + ["--mission", "Santa 2026"] + groups):
+            self.assertEqual(tracker.parse_args().mission_group, ["Santa", "Family"])
+        with patch("sys.argv", base + groups), self.assertRaises(SystemExit):
+            tracker.parse_args()
 
     def test_preflight_does_not_need_route(self):
         result = Mock()
@@ -198,7 +314,7 @@ class LiveTests(unittest.TestCase):
             self.assertEqual([e.find("detail/link").get("uid") for e in events[1:]],
                              [tracker.RB_UUID, tracker.NEXT_UUID])
             if minute < 0:
-                mission.sync.assert_not_called()
+                mission.sync.assert_called_once_with([])
             else:
                 self.assertEqual(len(mission.sync.call_args.args[0]), 2)
 

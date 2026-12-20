@@ -31,7 +31,25 @@ status but no present counts.
 
 ### Optional mission history
 
-Set `--mission` to the name of an **existing** TAK Server mission.
+Set `--mission` to the desired TAK Server mission name. The tracker
+checks for the mission at startup, even before takeoff. If the mission
+is missing (HTTP 404 or 410), it creates it using
+`PUT /Marti/api/missions/{name}` and verifies it by reading the mission
+CoT feed. An existing mission is reused without sending a creation
+request. A permission error or other failed lookup is not treated as
+proof that a mission is missing. Use one tracker instance to initialize
+a given mission; TAK Server versions may treat a concurrent creation
+request as a metadata update.
+
+New missions are created in the `Santa` group by default, with
+read-only subscribers; the creator has the owner subscription. Specify
+`--mission-group GROUP` to select another group (repeat the flag for
+multiple groups). This group option is used only at creation, and the
+client certificate must be authorized for the requested group(s) and
+mission creation. The tracker uses the owner token returned by the
+server and recovers an existing subscription token using the same
+client certificate and `SANTA` UID after restart.
+
 Completed delivery stops are published exclusively to that mission, even
 when the live stream uses multicast or unencrypted TCP. Each green
 delivery marker contains:
@@ -61,7 +79,7 @@ subsequent ticks and retries unconfirmed writes after 30 seconds.
 If the mission API fails, the tracker logs a warning and retries without
 broadcasting historical markers over the live connection. Omitting
 `--mission` runs live-only; delivery history is not sent anywhere. The
-tracker never creates or clears a mission automatically.
+tracker creates a missing mission at initialization, but never deletes or clears a mission. If a mission is removed while the tracker is running, restart with the desired mission name.
 
 See the [TAK Server API](https://docs.tak.gov/api/takserver) for the
 mission endpoints.
@@ -102,10 +120,12 @@ python3 santa_tracker.py --mode tls --host {takserver ip or hostname} --port 808
 
 ### TAK Server with mission delivery history
 
-Create a uniquely named mission (e.g. `Santa Tracker 2026`) in your TAK
-Server or Data Sync client. Give the tracker identity permission to read
-and write the mission, and make it visible to the intended subscribers.
-Use a new mission for each flight or test so old history remains separate.
+Choose a unique mission name (e.g. `Santa Tracker 2026`). The tracker will
+create it on the first successful mission API check if it is absent.
+Give the tracker identity permission to create missions in the `Santa`
+group (or the group specified by `--mission-group`). For an existing
+mission, the identity must have read and write permission. Use a new
+mission for each flight or test so old history remains separate.
 
 The CoT and HTTPS connections have independent ports:
 
@@ -113,7 +133,7 @@ The CoT and HTTPS connections have independent ports:
 python3 santa_tracker.py --mode tls --host tak.example.com --port 8089 \
   --cafile /path/to/ca.pem \
   --p12file /path/to/client.p12 --p12pass 'cert_password' \
-  --mission 'Santa Tracker 2026' \
+  --mission 'Santa Tracker 2026' --mission-group Santa \
   --mission-url https://tak.example.com:8443 --interval 10
 ```
 
@@ -125,7 +145,7 @@ API:
 python3 santa_tracker.py --mode tcp --host tak.example.com --port 8087 \
   --cafile /path/to/ca.pem \
   --certfile /path/to/client.pem --keyfile /path/to/client.key \
-  --mission 'Santa Tracker 2026' --mission-url https://tak.example.com:8443
+  --mission 'Santa Tracker 2026' --mission-group Santa --mission-url https://tak.example.com:8443
 ```
 
 Use a mission API hostname matching the server's HTTPS certificate.
@@ -162,7 +182,7 @@ You will be asked to choose:
 - Update interval (seconds)
 - Network details (host, port, bind IP, etc.)
 - Playback time offset
-- Optional existing mission name, HTTPS API origin and client certificate
+- Optional mission name, group for creation, HTTPS API origin and client certificate
 
 This is useful for quick testing or one-off runs.
 
@@ -173,7 +193,7 @@ This is useful for quick testing or one-off runs.
 #### Full usage
 ```bash
 usage: santa_tracker.py [-h] [--interval INTERVAL] [--once] [--quiet] [--mode {udp-mcast,tcp,tls}] [--bind BIND] [--mcast MCAST] [--iface IFACE] [--port PORT] [--host HOST] [--cafile CAFILE] [--certfile CERTFILE] [--keyfile KEYFILE]
-                        [--insecure] [--p12file P12FILE] [--p12pass P12PASS] [--time_offset TIME_OFFSET] [--mission MISSION] [--mission-url MISSION_URL]
+                        [--insecure] [--p12file P12FILE] [--p12pass P12PASS] [--time_offset TIME_OFFSET] [--mission MISSION] [--mission-url MISSION_URL] [--mission-group MISSION_GROUP]
 
 Google Santa Tracker -> CoT broadcaster (UDP/TCP/TLS)
 
@@ -197,9 +217,11 @@ options:
   --p12pass P12PASS     Password for --p12file (optional)
   --time_offset TIME_OFFSET 
                         Time offset in seconds applied to current time (negative delays Santa)
-  --mission MISSION     Existing TAK mission name for completed delivery history
+  --mission MISSION     TAK mission name for completed delivery history (created if absent)
   --mission-url MISSION_URL
                         TAK HTTPS API origin (defaults to https://HOST:8443)
+  --mission-group MISSION_GROUP
+                        Group for a new mission (repeatable; default: Santa)
 ```
 
 #### UDP Multicast (typical ATAK LAN setup)
@@ -275,4 +297,4 @@ On Ctrl+C, the tracker force-deletes the next destination marker and R&B arrow. 
 python3 -m unittest -v test_santa_tracker
 ```
 
-The tests use synthetic route data and mocked TAK Server responses to exercise timing, per-stop counts, mission ZIP payloads, restart backfill, retries, and live CoT isolation. A real-server validation is still needed: subscribe one TAK client to the test mission and leave a second client unsubscribed. Both should receive only the current live track, next destination, and R&B, while only mission subscribers see the green delivery markers. Restart the tracker and verify the mission marker count does not increase until another stop completes.
+The tests use synthetic route data and mocked TAK Server responses to exercise timing, per-stop counts, mission creation, owner-token recovery, mission ZIP payloads, restart backfill, retries, and live CoT isolation. A real-server validation is still needed: choose a test mission name that does not exist, run the tracker before takeoff, verify the mission appears in the intended group, then subscribe one TAK client to the test mission and leave a second client unsubscribed. Both should receive only the current live track, next destination, and R&B, while only mission subscribers see the green delivery markers. Restart the tracker and verify the mission marker count does not increase until another stop completes.

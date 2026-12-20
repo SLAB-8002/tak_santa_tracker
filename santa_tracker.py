@@ -762,16 +762,20 @@ def build_delivery_package(visits):
 
 
 class MissionPublisher:
-    """Write only to an existing TAK Server mission via its HTTPS API.
+    """Create if absent, then write only to the selected TAK Server mission.
 
     The server is the durable history. Confirm UIDs by reading mission CoT;
     stable UIDs and delayed retries handle restarts and ambiguous responses.
     """
-    def __init__(self, base_url, name, session, verbose=True, retry_seconds=30):
+    def __init__(self, base_url, name, session, verbose=True, retry_seconds=30, groups=None):
+        self.name = name
         self.url = base_url.rstrip("/") + "/Marti/api/missions/" + quote(name, safe="")
         self.session = session
         self.verbose = verbose
         self.retry_seconds = retry_seconds
+        self.groups = list(groups) if groups else ["Santa"]
+        self.initialized = False
+        self.token = None
         self.confirmed = set()
         self.attempted = {}
 
@@ -781,11 +785,69 @@ class MissionPublisher:
         if not 200 <= response.status_code < 300:
             raise RuntimeError(f"Unexpected mission API HTTP status {response.status_code}")
 
-    def sync(self, visits):
-        pending = [v for v in visits if v["uid"] not in self.confirmed]
-        if not pending:
+    @property
+    def mission_headers(self):
+        # Send the subscription token only as a header on mission operations.
+        return {"MissionAuthorization": "Bearer " + self.token} if self.token else {}
+
+    def recover_subscription(self):
+        """Recover the existing owner/subscriber token using the client cert."""
+        response = self.session.get(
+            self.url + "/subscription", params={"uid": SANTA_UUID},
+            timeout=5, allow_redirects=False,
+        )
+        if response.status_code in (404, 410):
+            # No subscription (or no mission). The CoT GET determines existence.
+            self.token = None
             return
-        response = self.session.get(self.url + "/cot", timeout=5, allow_redirects=False)
+        self.check_response(response)
+        result = response.json()
+        data = result.get("data") if isinstance(result, dict) else None
+        if not isinstance(data, dict) or not isinstance(data.get("token"), str) or not data["token"]:
+            raise ValueError("Unexpected mission subscription response; no token returned")
+        self.token = data["token"]
+
+    def create_mission(self):
+        """Called only after a missing/gone mission response from the CoT GET."""
+        response = self.session.put(
+            self.url,
+            params={
+                "creatorUid": SANTA_UUID,
+                "group": self.groups,
+                "description": "Santa Tracker delivery history",
+                "defaultRole": "MISSION_READONLY_SUBSCRIBER",
+            },
+            timeout=10, allow_redirects=False,
+        )
+        if response.status_code == 409:
+            # Another process may have created the mission; re-read, don't
+            # submit another creation request or change its settings.
+            self.recover_subscription()
+            return
+        self.check_response(response)
+        result = response.json()
+        missions = result.get("data") if isinstance(result, dict) else None
+        if not isinstance(missions, list) or not any(
+            isinstance(m, dict) and str(m.get("name", "")).strip().casefold() == self.name.strip().casefold()
+            for m in missions
+        ):
+            raise ValueError("Unexpected mission creation response; named mission not returned")
+        created = next(m for m in missions if isinstance(m, dict) and
+                       str(m.get("name", "")).strip().casefold() == self.name.strip().casefold())
+        self.token = created.get("token")
+        if not isinstance(self.token, str) or not self.token:
+            # Older server versions may require retrieving the subscription.
+            self.recover_subscription()
+        if self.verbose:
+            print(f"[MISSION] Created {self.name!r} (groups: {', '.join(self.groups)})")
+
+    def get_cot(self):
+        return self.session.get(
+            self.url + "/cot", headers=self.mission_headers,
+            timeout=5, allow_redirects=False,
+        )
+
+    def confirm_cots(self, response):
         self.check_response(response)
         root = ET.fromstring(response.content)
         if root.tag != "events":
@@ -793,6 +855,29 @@ class MissionPublisher:
         self.confirmed.update(e.attrib["uid"] for e in root.findall("event") if "uid" in e.attrib)
         for uid in self.confirmed:
             self.attempted.pop(uid, None)
+
+    def sync(self, visits):
+        pending = [v for v in visits if v["uid"] not in self.confirmed]
+        if not self.initialized:
+            # Check/create at startup, even before takeoff or with no deliveries.
+            # Obtain a prior token first so an existing read-only mission works
+            # with the original creator's certificate after a restart.
+            self.recover_subscription()
+            response = self.get_cot()
+            if response.status_code in (404, 410) and self.token is None:
+                # An existing subscription is evidence of an existing mission;
+                # do not attempt creation if its CoT endpoint is inaccessible.
+                self.create_mission()
+                response = self.get_cot()
+            self.confirm_cots(response)
+            self.initialized = True
+            if self.verbose:
+                print(f"[MISSION] Ready: {self.name!r}")
+        elif not pending:
+            return
+        else:
+            self.confirm_cots(self.get_cot())
+
         now = time.monotonic()
         pending = [v for v in pending if v["uid"] not in self.confirmed
                    and now - self.attempted.get(v["uid"], float("-inf")) >= self.retry_seconds]
@@ -805,7 +890,7 @@ class MissionPublisher:
         response = self.session.put(
             self.url + "/contents/missionpackage",
             params={"creatorUid": SANTA_UUID}, data=payload,
-            headers={"Content-Type": "application/zip"},
+            headers={**self.mission_headers, "Content-Type": "application/zip"},
             timeout=10, allow_redirects=False,
         )
         self.check_response(response)
@@ -825,7 +910,7 @@ def open_mission_publisher(args, stack):
         session.cert = (cert, key)
     else:
         session.cert = (args.certfile, args.keyfile) if args.keyfile else args.certfile
-    return MissionPublisher(args.mission_url, args.mission, session, args.verbose)
+    return MissionPublisher(args.mission_url, args.mission, session, args.verbose, groups=args.mission_group)
 
 # ---------------------------------------------------------------------------
 # CoT builders (kept as your working versions)
@@ -1069,9 +1154,9 @@ def run_once(sender: SenderBase, args, mission=None, state=None):
         state["next_active"] = False
 
     # Never use the live sender for historical data, even on API failure.
-    if mission and live:
+    if mission:
         try:
-            mission.sync(list(completed_deliveries(dests, now_ms, takeoff_ms)))
+            mission.sync(list(completed_deliveries(dests, now_ms, takeoff_ms)) if live else [])
         except (requests.RequestException, ET.ParseError, ValueError, RuntimeError) as e:
             print(f"[MISSION] Delivery sync failed; will retry: {e}", file=sys.stderr)
             return False
@@ -1095,6 +1180,7 @@ def prompt_runtime_config() -> argparse.Namespace:
     ns.time_offset = int(input("Playback time offset seconds [0]: ").strip() or "0")
     ns.mission = None
     ns.mission_url = None
+    ns.mission_group = None
 
     # defaults
     ns.mode = None
@@ -1168,8 +1254,10 @@ def prompt_runtime_config() -> argparse.Namespace:
     else:
         raise SystemExit("Invalid selection")
 
-    ns.mission = input("Existing TAK mission name for delivery history (blank for live only): ").strip() or None
+    ns.mission = input("TAK mission name (created if missing; blank for live only): ").strip() or None
     if ns.mission:
+        group = input("Group for new mission [Santa]: ").strip()
+        ns.mission_group = [group] if group else None
         default_url = f"https://{ns.host}:8443" if ns.host else ""
         ns.mission_url = input(f"TAK HTTPS API base URL [{default_url}]: ").strip() or default_url
         if not (ns.certfile or ns.p12file):
@@ -1199,8 +1287,10 @@ def validate_config(args):
         raise SystemExit("--p12pass requires --p12file")
     if args.certfile and args.p12file:
         raise SystemExit("Use either PEM (--certfile/--keyfile) OR PKCS#12 (--p12file), not both")
-    if args.mission_url and not args.mission:
-        raise SystemExit("--mission-url requires --mission")
+    if (args.mission_url or args.mission_group) and not args.mission:
+        raise SystemExit("--mission-url and --mission-group require --mission")
+    if args.mission_group and any(not group.strip() for group in args.mission_group):
+        raise SystemExit("--mission-group must not be empty")
     if args.mission:
         if not args.mission.strip():
             raise SystemExit("--mission must not be empty")
@@ -1279,15 +1369,16 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--p12pass", help="Password for --p12file (optional)")
     p.add_argument("--time_offset", type=int, default=0, help="Time offset in seconds applied to current time (negative delays Santa)")
 
-    p.add_argument("--mission", help="Existing TAK mission name for completed delivery history")
+    p.add_argument("--mission", help="TAK mission name for completed delivery history (created if absent)")
     p.add_argument("--mission-url", help="TAK HTTPS API origin (defaults to https://HOST:8443)")
+    p.add_argument("--mission-group", action="append", help="Group for a new mission (repeatable; default: Santa)")
 
     args = p.parse_args()
     args.verbose = (not args.quiet)
     if args.mode:
         validate_config(args)
-    elif args.mission or args.mission_url:
-        p.error("--mission and --mission-url require --mode, or configure mission history interactively")
+    elif args.mission or args.mission_url or args.mission_group:
+        p.error("Mission options require --mode, or configure mission history interactively")
 
     return args
 
