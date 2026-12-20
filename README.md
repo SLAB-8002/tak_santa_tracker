@@ -14,6 +14,10 @@ This script pulls Santa’s live track + route metadata from a public Santa Trac
 
 ## Live stream vs. mission delivery history
 
+All emitted CoT event timestamps (`time`, `start`, `stale`) use whole UTC seconds,
+with no fractional seconds. Completed delivery markers use neutral ground
+CoT type `a-n-G`; existing confirmed mission history is not rewritten.
+
 The live CoT stream (UDP multicast, TCP, or TLS) contains only:
 
 | Object | CoT type | UID |
@@ -63,7 +67,6 @@ timing are identical in every mode.
 | `base64` (default) | Embedded directional and chimney PNGs | Embedded present PNG | None |
 | `iconset` | References the installed Santa Tracker iconset | References the installed present PNG | Import the ZIP into each client |
 | `standard` | Native CoT symbol (no custom icon) | Stock green marker | None |
-| `hybrid` (experimental) | Both iconset and embedded paths for the same sprite | Both paths for the same present PNG | Import the ZIP on iconset-capable clients |
 
 Clients without embedded Base64 support (observed in WinTAK and CloudTAK)
 can try the installed iconset or standard mode. The same CoT is sent to
@@ -105,38 +108,6 @@ stale map item locally or let it expire before retesting. Use a fresh
 mission name when switching modes during tests: existing confirmed
 delivery markers are not rewritten just to change their appearance.
 Actual rendering of the installed iconset needs client validation.
-
-#### Experimental hybrid mode
-
-Hybrid mode sends two `usericon` elements inside the same CoT detail:
-one installed iconset path and one embedded Base64 path for the same
-image. It does not publish a second marker, change the CoT UID, or split
-the mission. The destination pushpin and R&B are unchanged.
-
-Try both orders with the usual connection options, using a different
-test mission name for each run:
-
-```bash
-# Test A: iconset first (default hybrid order)
---icon-mode hybrid --hybrid-order iconset-first
-# Test B: Base64 first
---icon-mode hybrid --hybrid-order base64-first
-```
-
-These are arguments to append to the tracker command, not standalone
-commands. Run one tracker at a time because the live UIDs are fixed.
-Confirm the flying Santa, chimney sprite, completed present markers,
-and a fresh Data Sync download of historical markers on each client.
-Use a new mission name for each test: previously confirmed deliveries
-will not be rewritten. Clear stale live markers locally if necessary.
-
-There is no guaranteed client-side fallback between these two elements.
-A client or TAK Server may choose one, ignore one, or reject the detail
-entirely. CloudTAK was observed rejecting hybrid events in both orders
-with `must be object (/event/detail/usericon)`. Use iconset mode for
-CloudTAK compatibility. Hybrid mode remains experimental and opt-in.
-If it does not work, return to `--icon-mode iconset` or `--icon-mode base64`
-using a fresh mission for testing.
 
 To generate a fresh copy of the iconset from the embedded artwork:
 
@@ -249,6 +220,8 @@ python3 santa_tracker.py --mode tcp --host {takserver ip or hostname} --port 808
 ```
 
 ### TLS (mTLS) using a PKCS#12 client cert (.p12/.pfx)
+
+If the server certificate is trusted by the default trust store, no CA file is needed.
 ```bash
 python3 santa_tracker.py --mode tls --host {takserver ip or hostname} --port 8089 \
   --p12file /path/to/client.p12 --p12pass 'cert_password' \
@@ -289,7 +262,8 @@ Use a mission API hostname matching the server's HTTPS certificate.
 `--mission-url` defaults to `https://HOST:8443` for TCP/TLS and is
 required for UDP multicast. It is an HTTPS origin, without the
 `/Marti/api` suffix. The API verifies the server using the supplied
-CA PEM or system trust. Do not use `--insecure` outside isolated testing.
+CA PEM, PKCS#12 trust bundle, or default trust when no file is provided.
+Do not use `--insecure` outside isolated testing.
 
 Before upgrading a running older version, stop it. Existing raw city-ID
 markers from that version may still be on clients; remove them manually
@@ -319,8 +293,7 @@ You will be asked to choose:
 - Update interval (seconds)
 - Network details (host, port, bind IP, etc.)
 - Playback time offset
-- Icon mode (Base64, installed iconset, standard TAK symbols, or experimental hybrid)
-- Hybrid icon order (only when hybrid is selected)
+- Icon mode (Base64, installed iconset, or standard TAK symbols)
 - Assign Santa to the Red team (enabled by default)
 - Optional mission name, downloadable iconset attachment, group for creation, HTTPS API origin and client certificate
 
@@ -332,7 +305,7 @@ This is useful for quick testing or one-off runs.
 
 #### Full usage
 ```bash
-usage: santa_tracker.py [-h] [--interval INTERVAL] [--once] [--quiet] [--icon-mode {base64,iconset,standard,hybrid}] [--hybrid-order {iconset-first,base64-first}] [--no-santa-team] [--export-iconset ZIP] [--mode {udp-mcast,tcp,tls}] [--bind BIND] [--mcast MCAST] [--iface IFACE] [--port PORT] [--host HOST] [--cafile CAFILE] [--certfile CERTFILE] [--keyfile KEYFILE]
+usage: santa_tracker.py [-h] [--interval INTERVAL] [--once] [--quiet] [--icon-mode {base64,iconset,standard}] [--no-santa-team] [--export-iconset ZIP] [--mode {udp-mcast,tcp,tls}] [--bind BIND] [--mcast MCAST] [--iface IFACE] [--port PORT] [--host HOST] [--cafile CAFILE] [--capass CAPASS] [--certfile CERTFILE] [--keyfile KEYFILE]
                         [--insecure] [--p12file P12FILE] [--p12pass P12PASS] [--time_offset TIME_OFFSET] [--mission MISSION] [--mission-url MISSION_URL] [--mission-group MISSION_GROUP] [--no-mission-iconset]
 
 Google Santa Tracker -> CoT broadcaster (UDP/TCP/TLS)
@@ -342,12 +315,9 @@ options:
   --interval INTERVAL   Update interval in seconds (default: 10)
   --once                Run one iteration and exit
   --quiet               Less console output
-  --icon-mode {base64,iconset,standard,hybrid}
+  --icon-mode {base64,iconset,standard}
                         Icon rendering: embedded Base64 (default), installed
-                        iconset, stock TAK symbols, or experimental hybrid
-  --hybrid-order {iconset-first,base64-first}
-                        Order of the two usericon elements in hybrid mode only
-                        (default: iconset-first)
+                        iconset, or stock TAK symbols
   --no-santa-team       Omit Santa's Red team metadata if it overrides or
                         tints custom sprites
   --export-iconset ZIP  Export the Santa Tracker iconset ZIP and exit without
@@ -359,7 +329,9 @@ options:
   --iface IFACE         Multicast interface IP (default: 0.0.0.0)
   --port PORT           Port (default: 6969)
   --host HOST           Host for TCP/TLS
-  --cafile CAFILE       CA file for TLS server verification
+  --cafile CAFILE       CA trust bundle (PEM or PKCS#12 .p12/.pfx); omit for default trust
+  --capass CAPASS, -capass CAPASS
+                        Password for a PKCS#12 CA bundle (optional)
   --certfile CERTFILE   Client certificate file for mTLS
   --keyfile KEYFILE     Client private key file for mTLS
   --insecure            Disable TLS verification (testing only)
@@ -427,6 +399,36 @@ python3 santa_tracker.py \
   --keyfile /path/to/client.key \
   --interval 10
 ```
+
+##### CA trust options (TLS stream and HTTPS mission API)
+
+- PEM trust bundle: `--cafile /path/to/ca.pem`.
+- PKCS#12 trust bundle: `--cafile /path/to/truststore.p12 --capass 'ca_password'`
+  (also accepts `-capass`, and `.pfx` bundles).
+- No CA file: omit `--cafile` and `--capass` to use the default trust store.
+- Explicitly disable verification for isolated testing only: `--insecure`.
+  This applies to both encrypted CoT and mission HTTPS connections.
+
+A CA trust bundle is separate from the client identity (`--p12file` and
+`--p12pass`, or PEM certificate/key). PKCS#12 trust bundles may contain
+only certificates; the tracker extracts certificates into a temporary PEM
+without exporting any private keys. Temporary files are removed automatically.
+
+For example:
+
+```bash
+python3 santa_tracker.py --mode tls --host tak.example.com --port 8089 \
+  --cafile /path/to/truststore.p12 --capass 'ca_password' \
+  --p12file /path/to/client.p12 --p12pass 'client_password' \
+  --mission 'Santa Tracker 2026' --mission-group Santa \
+  --mission-url https://tak.example.com:8443 --icon-mode iconset
+```
+
+The TLS stream retains the existing private-CA behavior of validating
+the certificate chain without enforcing hostname matching when an explicit
+CA is provided. With no CA file, TLS verifies the hostname and certificate
+using the default trust store. Mission HTTPS verifies the hostname and
+certificate with either trust configuration. Use matching hostnames where possible.
 
 ## Time offset
 

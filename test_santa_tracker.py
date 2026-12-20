@@ -3,8 +3,12 @@ import base64
 import hashlib
 import io
 import struct
+import ssl
+import tempfile
 import unittest
 import uuid
+from contextlib import ExitStack
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 import xml.etree.ElementTree as ET
@@ -111,24 +115,6 @@ class IconTests(unittest.TestCase):
             self.assertEqual(event.get("type"), "a-n-A-C")
             self.assertIsNone(event.find("detail/usericon"))
 
-    def test_hybrid_live_icons_both_orders_and_all_sprites(self):
-        for order in tracker.HYBRID_ORDERS:
-            for bearing, delivering, filename in [
-                (0, False, "santa-north.png"), (90, False, "santa-east.png"),
-                (180, False, "santa-south.png"), (270, False, "santa-west.png"),
-                (None, False, "santa-south.png"), (None, True, "santa-delivering.png"),
-            ]:
-                with self.subTest(order=order, filename=filename):
-                    event = ET.fromstring(tracker.build_santa_cot(
-                        0, 0, 0, "Test", tracker.SANTA_UUID, bearing=bearing,
-                        delivering=delivering, icon_mode="hybrid", hybrid_order=order))
-                    paths = [e.get("iconsetpath") for e in event.findall("detail/usericon")]
-                    expected = [tracker.custom_icon_path(filename, "iconset"),
-                                tracker.custom_icon_path(filename, "base64")]
-                    self.assertEqual(paths, expected if order == "iconset-first" else expected[::-1])
-                    self.assertEqual(event.get("uid"), tracker.SANTA_UUID)
-                    self.assertIsNone(event.find("detail/color"))
-                    self.assertEqual(event.find("detail/__group").attrib, {"role": "Santa Claus", "name": "Red"})
 
     def test_red_team_fallback_and_optional_opt_out_all_modes(self):
         for mode in tracker.ICON_MODES:
@@ -195,21 +181,6 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(events[2].find("detail/usericon").get("iconsetpath"), tracker.STOCK_ICON_PATH)
         self.assertEqual(events[2].find("detail/color").get("argb"), "-16711936")
 
-    def test_hybrid_delivery_package_both_orders(self):
-        visit = visits(3)[0]
-        standard = ET.fromstring(tracker.build_delivery_cot(visit, "iconset"))
-        for order in tracker.HYBRID_ORDERS:
-            events = read_package(tracker.build_delivery_package([visit], "hybrid", order))
-            self.assertEqual(len(events), 1)
-            event = events[0]
-            paths = [e.get("iconsetpath") for e in event.findall("detail/usericon")]
-            expected = [tracker.custom_icon_path("present.png", "iconset"),
-                        tracker.custom_icon_path("present.png", "base64")]
-            self.assertEqual(paths, expected if order == "iconset-first" else expected[::-1])
-            self.assertEqual(event.get("uid"), visit["uid"])
-            self.assertEqual(event.findtext("detail/remarks"), standard.findtext("detail/remarks"))
-            self.assertEqual(event.find("point").attrib, standard.find("point").attrib)
-            self.assertEqual(event.find("detail/color").get("argb"), "-1")
 
     def test_only_completed_stops_and_completed_cumulative_deltas(self):
         self.assertEqual(visits(1.99), [])
@@ -303,17 +274,6 @@ class MissionPublisherTests(unittest.TestCase):
             for event in events:
                 self.assertEqual(event.find("detail/usericon").get("iconsetpath"), expected)
 
-    def test_mission_updates_preserve_hybrid_order(self):
-        for order in tracker.HYBRID_ORDERS:
-            publisher = tracker.MissionPublisher("https://tak.example.com:8443", "Santa 2026",
-                                                 self.session, False, icon_mode="hybrid",
-                                                 publish_iconset=False, hybrid_order=order)
-            publisher.sync(self.completed)
-            events = read_package(self.session.put.call_args.kwargs["data"])
-            self.assertEqual(len(events), 2)
-            for event in events:
-                self.assertEqual([e.get("iconsetpath") for e in event.findall("detail/usericon")],
-                                 list(tracker.custom_icon_paths("present.png", "hybrid", order)))
 
     def iconset_metadata(self, contents):
         return response(json_data={"data": [{"name": "Santa 2026", "guid": str(self.guid),
@@ -695,22 +655,31 @@ class ConfigurationTests(unittest.TestCase):
                 self.assertEqual(tracker.parse_args().icon_mode, mode)
         with patch("sys.argv", base + ["--icon-mode", "invalid"]), self.assertRaises(SystemExit):
             tracker.parse_args()
-
-    def test_hybrid_order_cli_and_interactive(self):
-        base = ["santa_tracker.py", "--mode", "tcp", "--host", "tak.example.com", "--icon-mode", "hybrid"]
-        with patch("sys.argv", base):
-            self.assertEqual(tracker.parse_args().hybrid_order, "iconset-first")
-        for order in tracker.HYBRID_ORDERS:
-            with patch("sys.argv", base + ["--hybrid-order", order]):
-                self.assertEqual(tracker.parse_args().hybrid_order, order)
-        with patch("sys.argv", base + ["--hybrid-order", "invalid"]), self.assertRaises(SystemExit):
+        with patch("sys.argv", base + ["--icon-mode", "hybrid"]), self.assertRaises(SystemExit):
             tracker.parse_args()
-        # UDP multicast, no mission, all defaults except hybrid and order.
-        with patch("builtins.input", side_effect=["1", "", "hybrid", "base64-first", "", "", "", "", "", "", ""]):
-            args = tracker.prompt_runtime_config()
-        self.assertEqual(args.icon_mode, "hybrid")
-        self.assertEqual(args.hybrid_order, "base64-first")
-        self.assertFalse(args.no_santa_team)
+        with patch("sys.argv", base + ["--hybrid-order", "iconset-first"]), self.assertRaises(SystemExit):
+            tracker.parse_args()
+
+    def test_ca_cli_and_interactive_options(self):
+        base = ["santa_tracker.py", "--mode", "tls", "--host", "tak.example.com"]
+        for flag in ("--capass", "-capass"):
+            with patch("sys.argv", base + ["--cafile", "ca.p12", flag, "password"]):
+                args = tracker.parse_args()
+                self.assertEqual(args.capass, "password")
+                self.assertEqual(tracker.build_sender_from_args(args).capass, "password")
+        for extra in (["--capass", "pw"], ["--cafile", "ca.pem", "--capass", "pw"]):
+            with patch("sys.argv", base + extra), self.assertRaises(SystemExit):
+                tracker.parse_args()
+        with patch("sys.argv", base):
+            args = tracker.parse_args()
+            self.assertIsNone(args.cafile)
+            self.assertFalse(args.insecure)
+        with patch("builtins.input", return_value="ca.PFX"), patch.object(tracker, "getpass", return_value="pw"):
+            self.assertEqual(tracker.prompt_ca_bundle(), ("ca.PFX", "pw"))
+        with patch("builtins.input", return_value=""), patch.object(tracker, "getpass") as password:
+            self.assertEqual(tracker.prompt_ca_bundle(), (None, None))
+            password.assert_not_called()
+
 
     def test_santa_team_cli_and_interactive_opt_out(self):
         base = ["santa_tracker.py", "--mode", "tcp", "--host", "tak.example.com"]
@@ -760,11 +729,73 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(route, [])
 
 
+class CaBundleTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            from cryptography import x509
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric import rsa
+            from cryptography.hazmat.primitives.serialization import pkcs12
+        except ImportError:
+            self.skipTest("cryptography required for PKCS#12 integration tests")
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.p12 = Path(self.temp.name) / "trust.p12"
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "Santa test CA")])
+        now = datetime.now(timezone.utc)
+        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+                .public_key(key.public_key()).serial_number(x509.random_serial_number())
+                .not_valid_before(now - timedelta(days=1)).not_valid_after(now + timedelta(days=1))
+                .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+                .sign(key, hashes.SHA256()))
+        self.cert_pem = cert.public_bytes(serialization.Encoding.PEM)
+        self.p12.write_bytes(pkcs12.serialize_key_and_certificates(
+            None, None, None, [cert], serialization.BestAvailableEncryption(b"capassword")))
+        self.pem = Path(self.temp.name) / "ca.pem"
+        self.pem.write_bytes(self.cert_pem)
+
+    def test_certificate_only_pkcs12_extracts_and_cleans_up(self):
+        with ExitStack() as stack:
+            path = Path(tracker.resolve_ca_bundle(str(self.p12), "capassword", stack))
+            self.assertEqual(path.read_bytes(), self.cert_pem)
+            self.assertEqual(tracker.resolve_ca_bundle(str(self.pem), None, stack), str(self.pem))
+        self.assertFalse(path.exists())
+        with self.assertRaises(ValueError):
+            tracker.materialize_ca_p12_to_pem(self.p12, "wrong")
+
+    def test_tls_context_accepts_pem_and_pkcs12_and_default_trust(self):
+        for path, password, insecure in ((str(self.pem), None, False),
+                                         (str(self.p12), "capassword", False),
+                                         (None, None, False), (None, None, True)):
+            sender = tracker.TlsSender("localhost", 8089, None, path, None, None, insecure, capass=password)
+            sender._build_context()
+            self.assertEqual(sender.ctx.verify_mode, ssl.CERT_NONE if insecure else ssl.CERT_REQUIRED)
+            if path:
+                self.assertIn(ssl.PEM_cert_to_DER_cert(self.cert_pem.decode()), sender.ctx.get_ca_certs(binary_form=True))
+            elif not insecure:
+                self.assertTrue(sender.ctx.check_hostname)
+            sender.close()
+
+    def test_mission_session_uses_ca_bundle_until_exit(self):
+        base = ["santa_tracker.py", "--mode", "tcp", "--host", "tak.example.com",
+                "--mission", "Santa TEST", "--certfile", "client.pem", "--no-mission-iconset"]
+        for flags, expected in (([], True), (["--insecure"], False), (["--cafile", str(self.pem)], str(self.pem))):
+            with patch("sys.argv", base + flags), ExitStack() as stack:
+                publisher = tracker.open_mission_publisher(tracker.parse_args(), stack)
+                self.assertEqual(publisher.session.verify, expected)
+        with patch("sys.argv", base + ["--cafile", str(self.p12), "--capass", "capassword"]), ExitStack() as stack:
+            publisher = tracker.open_mission_publisher(tracker.parse_args(), stack)
+            path = Path(publisher.session.verify)
+            self.assertEqual(path.read_bytes(), self.cert_pem)
+        self.assertFalse(path.exists())
+
+
 class LiveTests(unittest.TestCase):
     def run_tick(self, minutes, mission=None, offset=0, state=None, icon_mode="base64",
-                 hybrid_order=tracker.DEFAULT_HYBRID_ORDER, no_santa_team=False):
+                 no_santa_team=False):
         args = argparse.Namespace(time_offset=offset, verbose=False, interval=10, icon_mode=icon_mode,
-                                  hybrid_order=hybrid_order, no_santa_team=no_santa_team)
+                                  no_santa_team=no_santa_team)
         now = TAKEOFF + minutes * MINUTE
         info = {"now": now - offset * 1000, "takeoff": TAKEOFF, "duration": 7 * MINUTE}
         position = tracker.santa_pos_from_route({"destinations": ROUTE}, now, TAKEOFF)
@@ -772,6 +803,24 @@ class LiveTests(unittest.TestCase):
         with patch.object(tracker, "get_santa_location_and_route", return_value=(*position, ROUTE, info)):
             tracker.run_once(sender, args, mission, state)
         return [ET.fromstring(c.args[0]) for c in sender.send.call_args_list]
+
+    def test_whole_second_timestamps_and_neutral_delivery_markers(self):
+        stamp = datetime(2026, 12, 24, 10, 0, 1, 987654, tzinfo=timezone.utc)
+        self.assertEqual(tracker.iso_z(stamp), "2026-12-24T10:00:01Z")
+        for minutes in (-1, 2.5, 3.5, 7):
+            for event in self.run_tick(minutes):
+                for attr in ("time", "start", "stale"):
+                    self.assertRegex(event.get(attr), r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+                if event.get("uid") == tracker.NEXT_UUID:
+                    self.assertEqual(event.get("type"), "a-u-G")
+        for mode in tracker.ICON_MODES:
+            visit = visits(3)[0]
+            visit = {**visit, "arrival": visit["arrival"] + 987, "departure": visit["departure"] + 999}
+            event = read_package(tracker.build_delivery_package([visit], mode))[0]
+            self.assertEqual(event.get("type"), "a-n-G")
+            self.assertEqual(len(event.findall("detail/usericon")), 1)
+            for attr in ("time", "start", "stale"):
+                self.assertRegex(event.get(attr), r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
     def test_live_ticks_use_icon_mode_without_changing_destination_pin(self):
         for mode in ("iconset", "standard"):
@@ -791,22 +840,6 @@ class LiveTests(unittest.TestCase):
             self.assertEqual(mission.sync.call_args_list[0].args[0], [])
             self.assertEqual(mission.sync.call_args_list[1].args[0], visits(3))
 
-    def test_hybrid_ticks_keep_live_destination_and_mission_separate(self):
-        for order in tracker.HYBRID_ORDERS:
-            mission = Mock()
-            state = {}
-            arrived = self.run_tick(2.5, mission, state=state, icon_mode="hybrid", hybrid_order=order)
-            departed = self.run_tick(3, mission, state=state, icon_mode="hybrid", hybrid_order=order)
-            for events, filename in ((arrived, "santa-delivering.png"), (departed, "santa-east.png")):
-                self.assertEqual([e.get("iconsetpath") for e in events[0].findall("detail/usericon")],
-                                 list(tracker.custom_icon_paths(filename, "hybrid", order)))
-                self.assertEqual([e.get("iconsetpath") for e in events[1].findall("detail/usericon")],
-                                 [tracker.STOCK_ICON_PATH])
-                self.assertIsNone(events[2].find("detail/usericon"))
-            self.assertEqual(arrived[1].find("detail/color").get("argb"), "-256")
-            self.assertEqual(departed[1].find("detail/color").get("argb"), "-65536")
-            self.assertEqual(mission.sync.call_args_list[0].args[0], [])
-            self.assertEqual(mission.sync.call_args_list[1].args[0], visits(3))
 
     def test_live_only_three_fixed_uids_and_no_counts(self):
         mission = Mock()

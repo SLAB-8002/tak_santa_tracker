@@ -45,9 +45,7 @@ ICONSET_UID = "fda050be-1a73-5029-85f3-6369641e3765"
 ICONSET_GROUP = "Santa"
 ICONSET_FILENAME = "santa-tracker-icons.zip"
 STOCK_ICON_PATH = "ad78aafb-83a6-4c07-b2b9-a897a8b6a38f/Markers/wht-circle.png"
-ICON_MODES = ("base64", "iconset", "standard", "hybrid")
-HYBRID_ORDERS = ("iconset-first", "base64-first")
-DEFAULT_HYBRID_ORDER = "iconset-first"
+ICON_MODES = ("base64", "iconset", "standard")
 
 # Approved coordinated 64x64 transparent directional Santa sleigh sprites.
 SANTA_ICON_N = (
@@ -696,6 +694,45 @@ def materialize_p12_to_pem(p12file, p12pass):
     return tuple(paths)
 
 
+def is_pkcs12_file(filename):
+    return bool(filename) and Path(filename).suffix.lower() in (".p12", ".pfx")
+
+
+def materialize_ca_p12_to_pem(cafile, capass):
+    """Read the CA certificate(s) from a PKCS#12 bundle; never export its key."""
+    try:
+        from cryptography.hazmat.primitives.serialization import Encoding
+        from cryptography.hazmat.primitives.serialization.pkcs12 import load_key_and_certificates
+    except ImportError as e:
+        raise RuntimeError("PKCS#12 requires the cryptography package") from e
+    _, cert, extras = load_key_and_certificates(
+        Path(cafile).read_bytes(), capass.encode("utf-8") if capass is not None else None
+    )
+    certificates = ([cert] if cert is not None else []) + list(extras or [])
+    if not certificates:
+        raise ValueError("CA PKCS#12 bundle contains no certificates")
+    pem = b"".join(dict.fromkeys(c.public_bytes(Encoding.PEM) for c in certificates))
+    path = None
+    try:
+        with tempfile.NamedTemporaryFile("wb", delete=False, suffix=".pem") as f:
+            path = f.name
+            f.write(pem)
+    except BaseException:
+        if path:
+            Path(path).unlink(missing_ok=True)
+        raise
+    return path
+
+
+def resolve_ca_bundle(cafile, capass, stack):
+    """Resolve PEM or PKCS#12 CA files, keeping temporary PEMs in scope."""
+    if not is_pkcs12_file(cafile):
+        return cafile
+    path = materialize_ca_p12_to_pem(cafile, capass)
+    stack.callback(Path(path).unlink, missing_ok=True)
+    return path
+
+
 # ---------------------------------------------------------------------------
 # Output Senders (UDP multicast, TCP, TLS)
 # ---------------------------------------------------------------------------
@@ -828,11 +865,13 @@ class TlsSender(SenderBase):
         # NEW:
         p12file: str | None = None,
         p12pass: str | None = None,
+        capass: str | None = None,
     ):
         self.host = host
         self.port = port
         self.bind_ip = bind_ip
         self.cafile = cafile
+        self.capass = capass
         self.certfile = certfile
         self.keyfile = keyfile
         self.p12file = p12file
@@ -855,17 +894,19 @@ class TlsSender(SenderBase):
             raise
 
     def _build_context(self):
-        # Server verification behavior:
-        # - insecure=True => CERT_NONE
-        # - insecure=False + cafile provided => CERT_REQUIRED using cafile
-        # - insecure=False + cafile None => CERT_NONE (CA not required)
-        if self.insecure or not self.cafile:
+        # A missing CA file uses the default trust store, not CERT_NONE.
+        if self.insecure:
             ctx = ssl.create_default_context()
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
         else:
-            ctx = ssl.create_default_context(cafile=self.cafile)
-            ctx.check_hostname = False  # TAK commonly uses IPs / non-matching names
+            with ExitStack() as stack:
+                ca_pem = resolve_ca_bundle(self.cafile, self.capass, stack)
+                ctx = ssl.create_default_context(cafile=ca_pem)
+            if self.cafile:
+                # Preserve existing TAK stream behavior for explicitly trusted
+                # private CAs, since many deployments connect by IP.
+                ctx.check_hostname = False
 
         # Client cert for mTLS (PKCS#12 takes precedence if provided)
         if self.p12file:
@@ -893,7 +934,7 @@ class TlsSender(SenderBase):
         assert self.ctx is not None
         self.sock = self.ctx.wrap_socket(
             raw,
-            server_hostname=self.host if (not self.insecure and self.cafile) else None
+            server_hostname=self.host if not self.insecure else None
         )
 
     def close(self):
@@ -945,7 +986,7 @@ def api_is_live(info_json: dict) -> bool:
     return now_ms >= takeoff_ms
 
 def iso_z(dt: datetime) -> str:
-    return dt.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 def format_countdown(info_json: dict) -> str:
     now_ms = info_json.get("now")
@@ -1045,21 +1086,6 @@ def custom_icon_path(filename, icon_mode):
     if icon_mode == "standard":
         return None
     raise ValueError(f"Unknown icon mode: {icon_mode}")
-
-
-def custom_icon_paths(filename, icon_mode, hybrid_order=DEFAULT_HYBRID_ORDER):
-    """Return ordered usericon paths; hybrid is an experimental dual detail.
-
-    Both paths describe the same PNG. No TAK client fallback behavior is
-    guaranteed, and a server may preserve only one of these details.
-    """
-    if icon_mode == "hybrid":
-        if hybrid_order not in HYBRID_ORDERS:
-            raise ValueError(f"Unknown hybrid icon order: {hybrid_order}")
-        modes = ("iconset", "base64") if hybrid_order == "iconset-first" else ("base64", "iconset")
-        return tuple(custom_icon_path(filename, mode) for mode in modes)
-    path = custom_icon_path(filename, icon_mode)
-    return (path,) if path else ()
 
 
 def build_iconset_archive():
@@ -1409,7 +1435,7 @@ def visited_deliveries(destinations, now_ms, takeoff_ms):
         }
 
 
-def build_delivery_cot(visit, icon_mode="base64", hybrid_order=DEFAULT_HYBRID_ORDER):
+def build_delivery_cot(visit, icon_mode="base64"):
     """Build a durable, mission-only delivery marker, not a live GOTO."""
     if not visit["complete"]:
         raise ValueError("Only completed deliveries belong in the mission")
@@ -1418,7 +1444,7 @@ def build_delivery_cot(visit, icon_mode="base64", hybrid_order=DEFAULT_HYBRID_OR
     # Keep the mission marker drawable well beyond the current flight.
     stale = max(departure, datetime.now(timezone.utc)) + timedelta(days=365)
     event = ET.Element("event", {
-        "version": "2.0", "uid": visit["uid"], "type": "a-u-G",
+        "version": "2.0", "uid": visit["uid"], "type": "a-n-G",
         "time": iso_z(departure), "start": iso_z(arrival), "stale": iso_z(stale),
         "how": "m-g",
     })
@@ -1430,10 +1456,9 @@ def build_delivery_cot(visit, icon_mode="base64", hybrid_order=DEFAULT_HYBRID_OR
     name = ", ".join(filter(None, [visit["name"], visit["region"]]))
     ET.SubElement(detail, "contact", {"callsign": name})
     # White preserves custom artwork; use a stock green pin in standard mode.
-    icon_paths = custom_icon_paths("present.png", icon_mode, hybrid_order)
-    ET.SubElement(detail, "color", {"argb": "-1" if icon_paths else "-16711936"})
-    for icon_path in icon_paths or (STOCK_ICON_PATH,):
-        ET.SubElement(detail, "usericon", {"iconsetpath": icon_path})
+    icon_path = custom_icon_path("present.png", icon_mode)
+    ET.SubElement(detail, "color", {"argb": "-1" if icon_path else "-16711936"})
+    ET.SubElement(detail, "usericon", {"iconsetpath": icon_path or STOCK_ICON_PATH})
     remarks = (
         "Status: Delivery Complete\n"
         f"Presents delivered here: {visit['delivered']:,}\n"
@@ -1445,7 +1470,7 @@ def build_delivery_cot(visit, icon_mode="base64", hybrid_order=DEFAULT_HYBRID_OR
     return ET.tostring(event, encoding="utf-8", xml_declaration=True)
 
 
-def build_delivery_package(visits, icon_mode="base64", hybrid_order=DEFAULT_HYBRID_ORDER):
+def build_delivery_package(visits, icon_mode="base64"):
     """TAK mission package ZIP containing one .cot per new or updated stop."""
     manifest = ET.Element("MissionPackageManifest", {"version": "2"})
     config = ET.SubElement(manifest, "Configuration")
@@ -1458,7 +1483,7 @@ def build_delivery_package(visits, icon_mode="base64", hybrid_order=DEFAULT_HYBR
             filename = f"{visit['uid']}.cot"
             item = ET.SubElement(contents, "Content", {"zipEntry": filename, "ignore": "false"})
             ET.SubElement(item, "Parameter", {"name": "uid", "value": visit["uid"]})
-            package.writestr(filename, build_delivery_cot(visit, icon_mode, hybrid_order))
+            package.writestr(filename, build_delivery_cot(visit, icon_mode))
         package.writestr("MANIFEST/manifest.xml", ET.tostring(manifest, encoding="utf-8", xml_declaration=True))
     return buffer.getvalue()
 
@@ -1490,7 +1515,7 @@ class MissionPublisher:
     ambiguous responses without suppressing a departure update.
     """
     def __init__(self, base_url, name, session, verbose=True, retry_seconds=30, groups=None,
-                 icon_mode="base64", publish_iconset=True, hybrid_order=DEFAULT_HYBRID_ORDER):
+                 icon_mode="base64", publish_iconset=True):
         self.name = name
         self.url = base_url.rstrip("/") + "/Marti/api/missions/" + quote(name, safe="")
         self.session = session
@@ -1498,7 +1523,6 @@ class MissionPublisher:
         self.retry_seconds = retry_seconds
         self.groups = list(groups) if groups else ["Santa"]
         self.icon_mode = icon_mode
-        self.hybrid_order = hybrid_order
         self.iconset_zip = mission_iconset_archive() if publish_iconset else None
         self.iconset_hash = hashlib.sha256(self.iconset_zip).hexdigest() if self.iconset_zip else None
         self.iconset_confirmed = False
@@ -1723,7 +1747,7 @@ class MissionPublisher:
                    and now - self.attempted.get(self.visit_key(v), float("-inf")) >= self.retry_seconds]
         if not pending:
             return
-        payload = build_delivery_package(pending, self.icon_mode, self.hybrid_order)
+        payload = build_delivery_package(pending, self.icon_mode)
         # Record attempt before sending: a timeout may mean the write succeeded.
         for visit in pending:
             self.attempted[self.visit_key(visit)] = now
@@ -1742,7 +1766,7 @@ def open_mission_publisher(args, stack):
     if not args.mission:
         return None
     session = stack.enter_context(requests.Session())
-    session.verify = False if args.insecure else (args.cafile or True)
+    session.verify = False if args.insecure else (resolve_ca_bundle(args.cafile, args.capass, stack) or True)
     if args.p12file:
         cert, key = materialize_p12_to_pem(args.p12file, args.p12pass)
         stack.callback(Path(cert).unlink, missing_ok=True)
@@ -1752,14 +1776,14 @@ def open_mission_publisher(args, stack):
         session.cert = (args.certfile, args.keyfile) if args.keyfile else args.certfile
     return MissionPublisher(args.mission_url, args.mission, session, args.verbose,
                             groups=args.mission_group, icon_mode=args.icon_mode,
-                            publish_iconset=not args.no_mission_iconset, hybrid_order=args.hybrid_order)
+                            publish_iconset=not args.no_mission_iconset)
 
 # ---------------------------------------------------------------------------
 # CoT builders (kept as your working versions)
 # ---------------------------------------------------------------------------
 
 def build_santa_cot(lat, lon, hae_m, next_display, uid, stale_minutes=5, bearing=None,
-                    delivering=False, icon_mode="base64", hybrid_order=DEFAULT_HYBRID_ORDER,
+                    delivering=False, icon_mode="base64",
                     no_santa_team=False):
     now = datetime.now(timezone.utc)
     time_str = iso_z(now)
@@ -1792,7 +1816,8 @@ def build_santa_cot(lat, lon, hae_m, next_display, uid, stale_minutes=5, bearing
         ET.SubElement(detail, "__group", {"role": "Santa Claus", "name": "Red"})
 
     filename = "santa-delivering.png" if delivering else f"santa-{santa_direction_for_bearing(bearing)}.png"
-    for icon_path in custom_icon_paths(filename, icon_mode, hybrid_order):
+    icon_path = custom_icon_path(filename, icon_mode)
+    if icon_path:
         ET.SubElement(detail, "usericon", {"iconsetpath": icon_path})
 
     remarks = ET.SubElement(detail, "remarks")
@@ -1912,8 +1937,8 @@ def build_delete_cot(tgt_uid: str, stale_seconds: int = 5) -> str:
       - includes dummy <point .../>
     """
     now = datetime.now(timezone.utc)
-    start = now.isoformat(timespec="milliseconds").replace("+00:00", "Z")
-    stale = (now + timedelta(seconds=stale_seconds)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    start = iso_z(now)
+    stale = iso_z(now + timedelta(seconds=stale_seconds))
 
     event = ET.Element("event", {
         "version": "2.0",
@@ -2001,7 +2026,7 @@ def run_once(sender: SenderBase, args, mission=None, state=None):
             bearing = next_bearing
     sender.send(build_santa_cot(lat, lon, hae_m, next_display, uid=SANTA_UUID,
                                 bearing=bearing, delivering=delivering, icon_mode=args.icon_mode,
-                                hybrid_order=args.hybrid_order, no_santa_team=args.no_santa_team))
+                                no_santa_team=args.no_santa_team))
     if args.verbose:
         print(f"[Santa] {lat:.6f},{lon:.6f} {'delivering' if delivering else 'next'}={next_display}")
 
@@ -2037,8 +2062,16 @@ def run_once(sender: SenderBase, args, mission=None, state=None):
     return True
 
 
+def prompt_ca_bundle():
+    cafile = input("CA file path (PEM/P12/PFX; blank for default trust): ").strip() or None
+    capass = None
+    if is_pkcs12_file(cafile):
+        capass = getpass("CA PKCS#12 password (optional): ") or None
+    return cafile, capass
+
+
 def prompt_runtime_config(default_icon_mode="base64", no_mission_iconset=False,
-                          default_hybrid_order=DEFAULT_HYBRID_ORDER, no_santa_team=False) -> argparse.Namespace:
+                          no_santa_team=False) -> argparse.Namespace:
     print("No --mode specified. Configure output:\n")
     print("1) UDP Multicast")
     print("2) TCP (unencrypted)")
@@ -2052,10 +2085,7 @@ def prompt_runtime_config(default_icon_mode="base64", no_mission_iconset=False,
     ns.interval = interval
     ns.once = False
     ns.verbose = True
-    ns.icon_mode = input(f"Icon mode (base64/iconset/standard/hybrid) [{default_icon_mode}]: ").strip().lower() or default_icon_mode
-    ns.hybrid_order = default_hybrid_order
-    if ns.icon_mode == "hybrid":
-        ns.hybrid_order = input(f"Hybrid icon order (iconset-first/base64-first) [{default_hybrid_order}]: ").strip().lower() or default_hybrid_order
+    ns.icon_mode = input(f"Icon mode (base64/iconset/standard) [{default_icon_mode}]: ").strip().lower() or default_icon_mode
     default_team = "n" if no_santa_team else "y"
     team = input(f"Assign Santa to Red team? [y/n, default {default_team}]: ").strip().lower() or default_team
     if team not in ("y", "yes", "n", "no"):
@@ -2075,6 +2105,7 @@ def prompt_runtime_config(default_icon_mode="base64", no_mission_iconset=False,
     ns.port = DEFAULT_PORT
     ns.host = None
     ns.cafile = None
+    ns.capass = None
     ns.certfile = None
     ns.keyfile = None
     ns.insecure = False
@@ -2111,7 +2142,7 @@ def prompt_runtime_config(default_icon_mode="base64", no_mission_iconset=False,
         ns.host = input("Host: ").strip()
         ns.port = int(input(f"TLS Port [{DEFAULT_PORT}]: ").strip() or str(DEFAULT_PORT))
 
-        ns.cafile = input("CA file path (optional): ").strip() or None
+        ns.cafile, ns.capass = prompt_ca_bundle()
 
         print("\nClient authentication (mTLS) (optional):")
         print("1) None")
@@ -2161,8 +2192,9 @@ def prompt_runtime_config(default_icon_mode="base64", no_mission_iconset=False,
                 ns.p12pass = getpass("P12 password (optional): ") or None
             else:
                 raise SystemExit("Invalid client auth selection")
-        if not ns.cafile:
-            ns.cafile = input("Mission API CA PEM path (blank for system trust): ").strip() or None
+        if ns.mode != "tls":
+            ns.cafile, ns.capass = prompt_ca_bundle()
+            ns.insecure = input("Disable HTTPS verification? (y/N): ").strip().lower() == "y"
 
     validate_config(ns)
     return ns
@@ -2170,15 +2202,15 @@ def prompt_runtime_config(default_icon_mode="base64", no_mission_iconset=False,
 
 def validate_config(args):
     if args.icon_mode not in ICON_MODES:
-        raise SystemExit("--icon-mode must be base64, iconset, standard, or hybrid")
-    if args.hybrid_order not in HYBRID_ORDERS:
-        raise SystemExit("--hybrid-order must be iconset-first or base64-first")
+        raise SystemExit("--icon-mode must be base64, iconset, or standard")
     if not math.isfinite(args.interval) or args.interval <= 0:
         raise SystemExit("--interval must be positive")
     if args.keyfile and not args.certfile:
         raise SystemExit("--keyfile requires --certfile")
     if args.p12pass and not args.p12file:
         raise SystemExit("--p12pass requires --p12file")
+    if args.capass is not None and not is_pkcs12_file(args.cafile):
+        raise SystemExit("--capass requires --cafile pointing to a .p12 or .pfx bundle")
     if args.certfile and args.p12file:
         raise SystemExit("Use either PEM (--certfile/--keyfile) OR PKCS#12 (--p12file), not both")
     if (args.mission_url or args.mission_group) and not args.mission:
@@ -2235,6 +2267,7 @@ def build_sender_from_args(args: argparse.Namespace) -> SenderBase:
             # NEW:
             p12file=args.p12file,
             p12pass=args.p12pass,
+            capass=args.capass,
         )
     raise SystemExit(f"Unknown mode: {args.mode}")
 
@@ -2245,9 +2278,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--once", action="store_true", help="Run one iteration and exit")
     p.add_argument("--quiet", action="store_true", help="Less console output")
     p.add_argument("--icon-mode", choices=ICON_MODES, default="base64",
-                   help="Icon rendering: embedded Base64 (default), installed iconset, stock TAK symbols, or experimental hybrid")
-    p.add_argument("--hybrid-order", choices=HYBRID_ORDERS, default=DEFAULT_HYBRID_ORDER,
-                   help="Order of the two usericon elements in hybrid mode only (default: iconset-first)")
+                   help="Icon rendering: embedded Base64 (default), installed iconset, or stock TAK symbols")
     p.add_argument("--no-santa-team", action="store_true",
                    help="Omit Santa's Red team metadata if it overrides or tints custom sprites")
     p.add_argument("--export-iconset", metavar="ZIP", type=Path,
@@ -2263,7 +2294,8 @@ def parse_args() -> argparse.Namespace:
 
     # TCP/TLS options
     p.add_argument("--host", help="Host for TCP/TLS")
-    p.add_argument("--cafile", help="CA file for TLS server verification")
+    p.add_argument("--cafile", help="CA trust bundle (PEM or PKCS#12 .p12/.pfx); omit for default trust")
+    p.add_argument("--capass", "-capass", help="Password for a PKCS#12 CA bundle (optional)")
     p.add_argument("--certfile", help="Client certificate file for mTLS")
     p.add_argument("--keyfile", help="Client private key file for mTLS")
     p.add_argument("--insecure", action="store_true", help="Disable TLS verification (testing only)")
@@ -2296,15 +2328,12 @@ def main():
         print(f"Exported Santa Tracker iconset: {args.export_iconset}")
         return
     if not args.mode:
-        args = prompt_runtime_config(args.icon_mode, args.no_mission_iconset, args.hybrid_order,
-                                     args.no_santa_team)
+        args = prompt_runtime_config(args.icon_mode, args.no_mission_iconset, args.no_santa_team)
 
     sender = build_sender_from_args(args)
 
     if args.verbose:
         print(f"Running every {args.interval:.1f}s via mode={args.mode}, icons={args.icon_mode}. Ctrl+C to stop.")
-        if args.icon_mode == "hybrid":
-            print(f"[ICONS] Experimental hybrid mode ({args.hybrid_order}); client fallback is not guaranteed.")
 
     with ExitStack() as stack:
         mission = open_mission_publisher(args, stack)
