@@ -19,20 +19,27 @@ The live CoT stream (UDP multicast, TCP, or TLS) contains only:
 | Object | CoT type | UID |
 | --- | --- | --- |
 | Santa's current position | `a-n-A-C` | `SANTA` |
-| Next destination | `a-u-G` | `SANTA-NEXT` |
+| Next destination or current delivery stop | `a-u-G` | `SANTA-NEXT` |
 | Range & Bearing to the next destination | `u-rb-a` | `SANTA-RB` |
 
-The next destination and R&B use fixed UIDs, so a destination change
-moves the existing objects rather than leaving a trail of markers. Their
-stale times are short and refreshed by each update. Before takeoff, at
+The destination pin and R&B use fixed UIDs, so a destination change
+moves the existing objects rather than leaving a trail of markers. The
+destination pin is red during flight. At arrival it turns yellow and
+stays at the current location until departure; the zero-length R&B
+is removed. On departure the red pin moves to the next destination
+and the R&B is restored. Their stale times are short and refreshed
+by each update. Before takeoff, at
 the final destination, and on Ctrl+C, the next marker and arrow are
 force-deleted. Santa's live remarks show the next destination or flight
 status but no present counts.
 
-Santa uses the original four embedded 64x64 PNG sprites from the prior
+While flying, Santa uses the original four embedded 64x64 PNG sprites from the prior
 simulation script. The icon faces north, east, south or west according
 to the bearing from Santa to the next destination; the south-facing
 sprite is used when no bearing is available, including before takeoff.
+During a delivery, the live `SANTA` icon becomes the embedded 48x48
+transparent Santa-and-chimney PNG and its remarks say Delivering toys.
+At departure the same live UID switches back to the directional sleigh.
 Icons are transmitted in the CoT `usericon` detail using a URL-safe
 `base64://` path. No image files or installed icon set are needed.
 Santa's CoT does not declare a team (`__group`) or an explicit tint
@@ -59,13 +66,12 @@ mission creation. The tracker uses the owner token returned by the
 server and recovers an existing subscription token using the same
 client certificate and `SANTA` UID after restart.
 
-Visited delivery stops are published exclusively to that mission, even
-when the live stream uses multicast or unencrypted TCP. On arrival, the
-tracker creates a Santa-delivering-toys-down-a-chimney marker (an embedded
-48x48 transparent PNG) with `Status: Delivering Toys` and the arrival time.
-It does not publish final counts while Santa is on the ground.
-At departure, the tracker updates the **same UID** to a red-and-gold
-present icon (an embedded 32x32 transparent PNG) with
+Completed delivery stops are published exclusively to that mission, even
+when the live stream uses multicast or unencrypted TCP. Arrival and
+in-progress delivery markers stay exclusively on the live CoT stream;
+the mission receives nothing for the current stop until departure.
+At departure the tracker publishes a red-and-gold present icon
+(an embedded 32x32 transparent PNG) with
 `Status: Delivery Complete` and:
 
 - City/region and position from the route;
@@ -91,12 +97,15 @@ membership by default, so reusing the same delivery UID across separate
 missions can cause the server to reject the item even after accepting
 the ZIP. The tracker reads the mission GUID during initialization to
 prevent this collision. Restarting midway through the flight backfills
-missing stops and resumes an in-progress visit without creating duplicate
-markers. Legacy global UIDs already present in the selected mission are
+missing completed stops without creating duplicate markers. Legacy
+global UIDs already present in the selected mission are
 kept; missing stops use the new mission-scoped UIDs.
 The tracker checks the marker's delivery status as well as its UID on
 readback, so an existing arrival marker never suppresses the departure
-update. The console reports how many expected delivery markers and
+update. Arrival markers left by an earlier tracker revision are
+completed using their existing UID when Santa departs; use a fresh
+mission for a clean completed-only history. No existing markers are
+deleted by the tracker. The console reports how many expected delivery markers and
 completed stops have been read back, rather than treating an HTTP success
 as confirmation. Unconfirmed writes are retried after 30 seconds, independently
 for each stage. Previously completed markers are recognized and retained,
@@ -324,4 +333,4 @@ On Ctrl+C, the tracker force-deletes the next destination marker and R&B arrow. 
 python3 -m unittest -v test_santa_tracker
 ```
 
-The tests use synthetic route data and mocked TAK Server responses to exercise arrival/departure timing, per-stop counts, mission creation, owner-token recovery, mission ZIP payloads, mission-scoped UIDs, partial readback, restart backfill, phase-specific retries, embedded icon encoding/direction and live CoT isolation. To validate on a real server, subscribe one TAK client to a test mission and leave a second client unsubscribed. Both should receive only the current live track (with Santa facing the next destination), next destination, and R&B. At an unvisited stop, verify that mission subscribers see the Santa-and-chimney arrival marker, then that the same marker becomes a present icon with the final counts on departure. Restart during a stop and verify that the arrival marker and the completed marker share a single UID, with no duplicate pin or premature final count. Repeat the same mid-flight test in another mission; verify that all expected markers are confirmed by the readback log before testing the clients' download behavior. Confirm custom icon rendering in your TAK clients before relying on it.
+The tests use synthetic route data and mocked TAK Server responses to exercise arrival/departure timing, per-stop counts, mission creation, owner-token recovery, mission ZIP payloads, mission-scoped UIDs, partial readback, restart backfill, retries, embedded icon encoding/direction and live CoT isolation. To validate on a real server, subscribe one TAK client to a test mission and leave a second client unsubscribed. Both should see the same live Santa, destination pin and R&B. At an unvisited stop, verify that Santa becomes the chimney sprite, the destination pin remains yellow at the stop, and the R&B disappears. Neither client should receive a mission item for this stop until departure. At departure verify the original live Santa UID restores a directional sleigh, the red pin moves to the next destination, the R&B returns, and only mission subscribers receive the completed present marker with final counts. Restart during a stop and verify that no incomplete delivery marker is uploaded, followed by exactly one completed marker on departure. Repeat the same mid-flight test in another mission; verify all expected completed markers are confirmed by readback. Confirm custom icon rendering in your TAK clients before relying on it.

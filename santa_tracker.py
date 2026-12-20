@@ -1201,7 +1201,7 @@ def _shifted_arr_dep_ms(d: dict, shift_ms: int) -> tuple[int, int]:
     return arr + shift_ms, dep + shift_ms
 
 def visited_deliveries(destinations, now_ms, takeoff_ms):
-    """Yield arrived route stops; include final counts only after departure.
+    """Yield completed delivery stops only, at or after departure.
 
     The route provides cumulative values, not individual city totals.
     Launch and landing are delivery-free routing endpoints. The arrival and
@@ -1221,22 +1221,19 @@ def visited_deliveries(destinations, now_ms, takeoff_ms):
         raw_id = str(dest.get("id") or "")
         if raw_id.lower() == "landing":
             continue
-        complete = departure <= now_ms
-        delivered = cumulative = None
-        if complete:
-            # Never invent a count if upstream data is incomplete or inconsistent.
-            try:
-                cumulative = int(dest.get("presentsDelivered", 0) if raw_id.lower() in ("takeoff", "launch")
-                                 else dest["presentsDelivered"])
-            except (KeyError, ValueError, TypeError) as e:
-                raise ValueError("Missing or invalid cumulative presents for stop %s" % i) from e
-            if cumulative < previous:
-                raise ValueError("Cumulative presents decreased at stop %s" % i)
-            delivered = cumulative - previous
-            previous = cumulative
+        if departure > now_ms:
+            break
+        # Never invent a count if upstream data is incomplete or inconsistent.
+        try:
+            cumulative = int(dest.get("presentsDelivered", 0) if raw_id.lower() in ("takeoff", "launch")
+                             else dest["presentsDelivered"])
+        except (KeyError, ValueError, TypeError) as e:
+            raise ValueError("Missing or invalid cumulative presents for stop %s" % i) from e
+        if cumulative < previous:
+            raise ValueError("Cumulative presents decreased at stop %s" % i)
+        delivered = cumulative - previous
+        previous = cumulative
         if raw_id.lower() in ("takeoff", "launch"):
-            if not complete:
-                break
             continue
         coords = dest_coords_from_obj(dest)
         if not coords or not (-90 <= coords[0] <= 90 and -180 <= coords[1] <= 180):
@@ -1251,22 +1248,21 @@ def visited_deliveries(destinations, now_ms, takeoff_ms):
             "region": dest.get("region") or "",
             "lat": coords[0], "lon": coords[1],
             "arrival": arrival, "departure": departure,
-            "complete": complete, "delivered": delivered, "cumulative": cumulative,
+            "complete": True, "delivered": delivered, "cumulative": cumulative,
         }
-        if not complete:
-            break
 
 
 def build_delivery_cot(visit):
     """Build a durable, mission-only delivery marker, not a live GOTO."""
+    if not visit["complete"]:
+        raise ValueError("Only completed deliveries belong in the mission")
     arrival = datetime.fromtimestamp(visit["arrival"] / 1000, timezone.utc)
     departure = datetime.fromtimestamp(visit["departure"] / 1000, timezone.utc)
-    complete = visit["complete"]
     # Keep the mission marker drawable well beyond the current flight.
     stale = max(departure, datetime.now(timezone.utc)) + timedelta(days=365)
     event = ET.Element("event", {
         "version": "2.0", "uid": visit["uid"], "type": "a-u-G",
-        "time": iso_z(departure if complete else arrival), "start": iso_z(arrival), "stale": iso_z(stale),
+        "time": iso_z(departure), "start": iso_z(arrival), "stale": iso_z(stale),
         "how": "m-g",
     })
     ET.SubElement(event, "point", {
@@ -1276,22 +1272,18 @@ def build_delivery_cot(visit):
     detail = ET.SubElement(event, "detail")
     name = ", ".join(filter(None, [visit["name"], visit["region"]]))
     ET.SubElement(detail, "contact", {"callsign": name})
-    # White tint preserves both full-color embedded PNGs. The same UID
-    # changes from the chimney sprite to the present icon at departure.
+    # White tint preserves the full-color present icon.
     ET.SubElement(detail, "color", {"argb": "-1"})
     ET.SubElement(detail, "usericon", {
-        "iconsetpath": "base64://" + tak_icon_b64(PRESENT_ICON if complete else DELIVERING_ICON)
+        "iconsetpath": "base64://" + tak_icon_b64(PRESENT_ICON)
     })
-    if complete:
-        remarks = (
-            "Status: Delivery Complete\n"
-            f"Presents delivered here: {visit['delivered']:,}\n"
-            f"Total presents delivered: {visit['cumulative']:,}\n"
-            f"Arrival (UTC): {iso_z(arrival)}\n"
-            f"Departure (UTC): {iso_z(departure)}"
-        )
-    else:
-        remarks = f"Status: Delivering Toys\nArrival (UTC): {iso_z(arrival)}"
+    remarks = (
+        "Status: Delivery Complete\n"
+        f"Presents delivered here: {visit['delivered']:,}\n"
+        f"Total presents delivered: {visit['cumulative']:,}\n"
+        f"Arrival (UTC): {iso_z(arrival)}\n"
+        f"Departure (UTC): {iso_z(departure)}"
+    )
     ET.SubElement(detail, "remarks").text = remarks
     return ET.tostring(event, encoding="utf-8", xml_declaration=True)
 
@@ -1468,6 +1460,9 @@ class MissionPublisher:
         return self.confirmed.get(uid, 0) < stage
 
     def sync(self, visits):
+        # Guard against callers passing in-progress visits. Even if the
+        # previous revision placed one in the mission, don't publish another.
+        visits = [v for v in visits if v["complete"]]
         if not self.initialized:
             # Check/create at startup, even before takeoff or with no deliveries.
             # Obtain a prior token first so an existing read-only mission works
@@ -1513,9 +1508,7 @@ class MissionPublisher:
         )
         self.check_response(response)
         if self.verbose:
-            arrived = sum(not v["complete"] for v in pending)
-            print(f"[MISSION] Submitted {arrived} arrival and {len(pending) - arrived} completed "
-                  "delivery marker(s); awaiting readback")
+            print(f"[MISSION] Submitted {len(pending)} completed delivery marker(s); awaiting readback")
 
 
 def open_mission_publisher(args, stack):
@@ -1536,7 +1529,7 @@ def open_mission_publisher(args, stack):
 # CoT builders (kept as your working versions)
 # ---------------------------------------------------------------------------
 
-def build_santa_cot(lat, lon, hae_m, next_display, uid, stale_minutes=5, bearing=None):
+def build_santa_cot(lat, lon, hae_m, next_display, uid, stale_minutes=5, bearing=None, delivering=False):
     now = datetime.now(timezone.utc)
     time_str = iso_z(now)
     stale = iso_z(now + timedelta(minutes=stale_minutes))
@@ -1565,17 +1558,17 @@ def build_santa_cot(lat, lon, hae_m, next_display, uid, stale_minutes=5, bearing
     # custom full-color sprite on some clients (e.g. CloudTAK).
     ET.SubElement(detail, "contact", {"callsign": "SANTA"})
 
-    icon = santa_icon_for_bearing(bearing)
+    icon = DELIVERING_ICON if delivering else santa_icon_for_bearing(bearing)
     if icon:
         ET.SubElement(detail, "usericon", {"iconsetpath": "base64://" + tak_icon_b64(icon)})
 
     remarks = ET.SubElement(detail, "remarks")
-    remarks.text = f"Next: {next_display}"
+    remarks.text = f"Delivering toys: {next_display}" if delivering else f"Next: {next_display}"
 
     return ET.tostring(event, encoding="utf-8", xml_declaration=True).decode("utf-8")
 
 
-def build_goto_cot(dest_info, uid, stale_minutes=1):
+def build_goto_cot(dest_info, uid, stale_minutes=1, delivering=False):
     now = datetime.now(timezone.utc)
     time_str = iso_z(now)
     stale = iso_z(now + timedelta(minutes=stale_minutes))
@@ -1612,9 +1605,9 @@ def build_goto_cot(dest_info, uid, stale_minutes=1):
 
     detail = ET.SubElement(event, "detail")
     ET.SubElement(detail, "contact", {"callsign": label})
-    ET.SubElement(detail, "color", {"argb": "-65536"})
+    ET.SubElement(detail, "color", {"argb": "-256" if delivering else "-65536"})
     remarks = ET.SubElement(detail, "remarks")
-    remarks.text = f"Santa's next destination: {label}"
+    remarks.text = f"Santa is delivering toys here: {label}" if delivering else f"Santa's next destination: {label}"
     ET.SubElement(detail, "usericon", {
         "iconsetpath": "ad78aafb-83a6-4c07-b2b9-a897a8b6a38f/Markers/wht-circle.png"
     })
@@ -1741,12 +1734,21 @@ def run_once(sender: SenderBase, args, mission=None, state=None):
     takeoff_ms = int(info["takeoff"]) if info.get("takeoff") else None
     dests = _sorted_dests(destinations)
     dest_info = None
+    delivering = False
+    if live and dests:
+        arr, dep = _shifted_arr_dep_ms(dests[idx], _compute_shift_ms(dests, takeoff_ms))
+        raw_id = str(dests[idx].get("id") or "").lower()
+        # Do not mistake takeoff/landing or zero-duration stops for deliveries.
+        # At the exact departure time the live sleigh resumes and the mission
+        # records completion, using the same shifted schedule as position.
+        delivering = raw_id not in ("takeoff", "launch", "landing") and arr <= now_ms < dep
 
     if not live:
         lat, lon, hae_m = NORTH_POLE_LAT, NORTH_POLE_LON, 0.0
         next_display = format_countdown(effective_info)
-    elif idx != next_idx:
-        next_dest_obj = dests[next_idx]
+    elif delivering or idx != next_idx:
+        # Keep the same destination pin on the occupied stop until departure.
+        next_dest_obj = dests[idx if delivering else next_idx]
         dest_info = resolve_destination(next_dest_obj)
         next_display = (", ".join(filter(None, [
             dest_info["name"], abbrev_state_or_province(dest_info.get("admin1") or "",
@@ -1758,27 +1760,38 @@ def run_once(sender: SenderBase, args, mission=None, state=None):
 
     # Transport contains only the live track and a single reusable next/R&B.
     bearing = None
-    if dest_info:
+    if dest_info and not delivering:
         slant_range, next_bearing, _ = compute_range_bearing_inclination(
             lat, lon, 0, dest_info["lat"], dest_info["lon"], 0
         )
         if slant_range > 0.01:
             bearing = next_bearing
-    sender.send(build_santa_cot(lat, lon, hae_m, next_display, uid=SANTA_UUID, bearing=bearing))
+    sender.send(build_santa_cot(lat, lon, hae_m, next_display, uid=SANTA_UUID,
+                                bearing=bearing, delivering=delivering))
     if args.verbose:
-        print(f"[Santa] {lat:.6f},{lon:.6f} next={next_display}")
+        print(f"[Santa] {lat:.6f},{lon:.6f} {'delivering' if delivering else 'next'}={next_display}")
 
     if dest_info:
         stale_minutes = max(1, args.interval * 3 / 60)
-        sender.send(build_goto_cot(dest_info, uid=NEXT_UUID, stale_minutes=stale_minutes))
-        sender.send(build_rb_cot(
-            lat, lon, hae_m, dest_info, parent_uid=SANTA_UUID,
-            range_uid=NEXT_UUID, uid=RB_UUID, stale_minutes=stale_minutes
-        ))
+        sender.send(build_goto_cot(dest_info, uid=NEXT_UUID, stale_minutes=stale_minutes,
+                                   delivering=delivering))
+        if delivering:
+            # The current pin is colocated with Santa. Remove the now-useless
+            # zero-length R&B while on the ground; restore it on departure.
+            if state.get("rb_active", True):
+                sender.send(build_delete_cot(RB_UUID))
+            state["rb_active"] = False
+        else:
+            sender.send(build_rb_cot(
+                lat, lon, hae_m, dest_info, parent_uid=SANTA_UUID,
+                range_uid=NEXT_UUID, uid=RB_UUID, stale_minutes=stale_minutes
+            ))
+            state["rb_active"] = True
         state["next_active"] = True
     elif state.get("next_active", True):
         clear_next_destination(sender)
         state["next_active"] = False
+        state["rb_active"] = False
 
     # Never use the live sender for historical data, even on API failure.
     if mission:

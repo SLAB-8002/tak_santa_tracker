@@ -60,6 +60,18 @@ def decode_icon(path):
     return base64.b64decode(payload + "=" * (-len(payload) % 4), altchars=b"-_", validate=True)
 
 
+def legacy_arrival(visit, uid=None):
+    """Simulate an arrival CoT left by an earlier tracker revision."""
+    event = ET.fromstring(tracker.build_delivery_cot(visit))
+    event.set("uid", uid or visit["uid"])
+    event.set("time", event.get("start"))
+    event.find("detail/remarks").text = "Status: Delivering Toys\nArrival (UTC): " + event.get("start")
+    event.find("detail/color").set("argb", "-256")
+    event.find("detail/usericon").set(
+        "iconsetpath", "ad78aafb-83a6-4c07-b2b9-a897a8b6a38f/Markers/wht-circle.png")
+    return event
+
+
 class IconTests(unittest.TestCase):
     def test_original_santa_sprites_exact_png_bytes(self):
         expected = {
@@ -98,17 +110,13 @@ class IconTests(unittest.TestCase):
 
 
 class DeliveryTests(unittest.TestCase):
-    def test_arrived_stops_and_completed_cumulative_deltas(self):
+    def test_only_completed_stops_and_completed_cumulative_deltas(self):
         self.assertEqual(visits(1.99), [])
-        self.assertEqual(len(visits(2)), 1)
-        active = visits(2.9)[0]
-        self.assertFalse(active["complete"])
-        self.assertIsNone(active["delivered"])
-        self.assertIsNone(active["cumulative"])
-        self.assertEqual(active["uid"], visits(3)[0]["uid"])
+        self.assertEqual(visits(2), [])
+        self.assertEqual(visits(2.9), [])
         self.assertTrue(visits(3)[0]["complete"])
         self.assertEqual([v["delivered"] for v in visits(3)], [100])
-        self.assertEqual([v["complete"] for v in visits(4)], [True, False])
+        self.assertEqual(visits(4), visits(3))
         self.assertEqual([v["delivered"] for v in visits(5)], [100, 350])
         self.assertEqual([v["cumulative"] for v in visits(8)], [100, 450])
         self.assertEqual(visits(-0.1), [])
@@ -126,29 +134,24 @@ class DeliveryTests(unittest.TestCase):
     def test_invalid_cumulative_not_guessed(self):
         broken = [dict(x) for x in ROUTE]
         broken[2]["presentsDelivered"] = 90
-        self.assertIsNone(visits(4, broken)[1]["delivered"])
+        self.assertEqual(visits(4, broken), visits(3))
         with self.assertRaises(ValueError):
             visits(5, broken)
 
-    def test_arrival_and_completion_marker_same_uid_with_new_status_and_time(self):
-        active = visits(2)[0]
+    def test_completed_marker_has_present_and_final_counts(self):
         complete = visits(3)[0]
-        arrival, departure = [ET.fromstring(tracker.build_delivery_cot(v)) for v in (active, complete)]
-        self.assertEqual(arrival.get("uid"), departure.get("uid"))
-        self.assertEqual(arrival.get("start"), departure.get("start"))
-        self.assertEqual(arrival.get("time"), arrival.get("start"))
-        self.assertLess(arrival.get("time"), departure.get("time"))
-        self.assertEqual(arrival.find("detail/color").get("argb"), "-1")
+        departure = ET.fromstring(tracker.build_delivery_cot(complete))
+        self.assertEqual(departure.get("uid"), complete["uid"])
+        self.assertLess(departure.get("start"), departure.get("time"))
         self.assertEqual(departure.find("detail/color").get("argb"), "-1")
-        self.assertEqual(arrival.find("detail/usericon").get("iconsetpath"),
-                         "base64://" + tracker.tak_icon_b64(tracker.DELIVERING_ICON))
         self.assertEqual(departure.find("detail/usericon").get("iconsetpath"),
                          "base64://" + tracker.tak_icon_b64(tracker.PRESENT_ICON))
-        self.assertIn("Status: Delivering Toys", arrival.findtext("detail/remarks"))
-        self.assertNotIn("Presents delivered", arrival.findtext("detail/remarks"))
-        self.assertNotIn("Departure", arrival.findtext("detail/remarks"))
         self.assertIn("Status: Delivery Complete", departure.findtext("detail/remarks"))
         self.assertIn("Presents delivered here: 100", departure.findtext("detail/remarks"))
+        with self.assertRaises(ValueError):
+            tracker.build_delivery_cot({**complete, "complete": False})
+        with self.assertRaises(ValueError):
+            tracker.build_delivery_package([{**complete, "complete": False}])
 
     def test_zero_dwell_stop_is_immediately_complete(self):
         route = [dict(x) for x in ROUTE]
@@ -207,43 +210,37 @@ class MissionPublisherTests(unittest.TestCase):
         self.publisher.sync(self.completed)
         self.session.put.assert_called_once()
 
-    def test_arrival_then_departure_updates_same_marker_after_readback(self):
-        active = visits(2)
+    def test_arrival_does_not_upload_and_departure_uploads_once(self):
         finished = visits(3)
         with patch.object(tracker.time, "monotonic", return_value=100):
-            self.publisher.sync(active)
-        first = read_package(self.session.put.call_args.kwargs["data"])[0]
-        root = ET.Element("events")
-        root.append(first)
-        self.session.get.return_value = response(ET.tostring(root))
+            self.publisher.sync(visits(2))
         with patch.object(tracker.time, "monotonic", return_value=105):
-            self.publisher.sync(active)
-        self.session.put.assert_called_once()
-        self.assertEqual(self.publisher.confirmed[self.scoped_uid(active[0])], 1)
-        # The completed phase must be eligible immediately, even if arrival
-        # was uploaded less than 30 seconds ago.
+            self.publisher.sync(visits(2.9))
+        self.session.put.assert_not_called()
         with patch.object(tracker.time, "monotonic", return_value=110):
             self.publisher.sync(finished)
-        second = read_package(self.session.put.call_args.kwargs["data"])[0]
-        self.assertEqual(first.get("uid"), second.get("uid"))
-        self.assertIn("Status: Delivery Complete", second.findtext("detail/remarks"))
-        self.assertEqual(self.session.put.call_count, 2)
-        root.remove(first)
-        root.append(second)
+        event = read_package(self.session.put.call_args.kwargs["data"])[0]
+        self.assertEqual(event.get("uid"), self.scoped_uid(finished[0]))
+        self.assertIn("Status: Delivery Complete", event.findtext("detail/remarks"))
+        self.assertEqual(event.find("detail/usericon").get("iconsetpath"),
+                         "base64://" + tracker.tak_icon_b64(tracker.PRESENT_ICON))
+        self.session.put.assert_called_once()
+        root = ET.Element("events")
+        root.append(event)
         self.session.get.return_value = response(ET.tostring(root))
         self.publisher.sync(finished)
         self.publisher.sync(finished)
-        self.assertEqual(self.publisher.confirmed[self.scoped_uid(active[0])], 2)
-        self.assertEqual(self.session.put.call_count, 2)
+        self.assertEqual(self.publisher.confirmed[self.scoped_uid(finished[0])], 2)
+        self.session.put.assert_called_once()
 
     def test_restart_with_arrival_marker_still_updates_completion(self):
         root = ET.Element("events")
-        root.append(ET.fromstring(tracker.build_delivery_cot(visits(2)[0])))
+        root.append(legacy_arrival(visits(3)[0]))
         self.session.get.return_value = response(ET.tostring(root))
         self.publisher.sync(visits(3))
         self.session.put.assert_called_once()
         updated = read_package(self.session.put.call_args.kwargs["data"])[0]
-        self.assertEqual(updated.get("uid"), visits(2)[0]["uid"])
+        self.assertEqual(updated.get("uid"), visits(3)[0]["uid"])
         self.assertIn("Status: Delivery Complete", updated.findtext("detail/remarks"))
 
     def test_legacy_completed_marker_not_reuploaded_or_downgraded(self):
@@ -257,21 +254,20 @@ class MissionPublisherTests(unittest.TestCase):
         self.publisher.sync(visits(3))
         self.session.put.assert_not_called()
 
-    def test_failed_arrival_does_not_delay_final_count(self):
-        self.session.put.side_effect = requests.Timeout()
+    def test_publisher_filters_incomplete_visits_even_if_passed_by_caller(self):
+        finished = visits(3)
         with patch.object(tracker.time, "monotonic", return_value=100):
-            with self.assertRaises(requests.Timeout):
-                self.publisher.sync(visits(2))
-        self.session.put.side_effect = None
+            self.publisher.sync([{**finished[0], "complete": False}])
+        self.session.put.assert_not_called()
         with patch.object(tracker.time, "monotonic", return_value=105):
-            self.publisher.sync(visits(3))
-        self.assertEqual(self.session.put.call_count, 2)
+            self.publisher.sync(finished)
+        self.session.put.assert_called_once()
         self.assertIn("Status: Delivery Complete",
                       read_package(self.session.put.call_args.kwargs["data"])[0].findtext("detail/remarks"))
 
     def test_departure_retries_if_readback_still_shows_arrival(self):
         root = ET.Element("events")
-        root.append(ET.fromstring(tracker.build_delivery_cot(visits(2)[0])))
+        root.append(legacy_arrival(visits(3)[0]))
         self.session.get.return_value = response(ET.tostring(root))
         finished = visits(3)
         with patch.object(tracker.time, "monotonic", return_value=100):
@@ -537,8 +533,8 @@ class LiveTests(unittest.TestCase):
                 self.assertEqual(len(mission.sync.call_args.args[0]), 2)
 
     def test_live_santa_icon_follows_bearing_without_changing_other_markers(self):
-        # Synthetic Alpha -> Bravo leg is eastward, including while at Alpha.
-        for minutes in (2, 3.5):
+        # Synthetic Alpha -> Bravo leg is eastward, including exact departure.
+        for minutes in (3, 3.5):
             events = self.run_tick(minutes)
             self.assertEqual(events[0].find("detail/usericon").get("iconsetpath"),
                              "base64://" + tracker.tak_icon_b64(tracker.SANTA_ICON_E))
@@ -547,21 +543,53 @@ class LiveTests(unittest.TestCase):
             self.assertFalse(events[1].find("detail/usericon").get("iconsetpath").startswith("base64://"))
             self.assertIsNone(events[2].find("detail/usericon"))
 
-    def test_arrival_switches_live_destination_and_publishes_active_mission_visit(self):
+    def test_live_delivery_holds_yellow_pin_and_only_publishes_present_on_departure(self):
         mission = Mock()
-        approaching = self.run_tick(1.9, mission)
-        arrived = self.run_tick(2, mission)
+        state = {}
+        approaching = self.run_tick(1.9, mission, state=state)
+        arrived = self.run_tick(2, mission, state=state)
+        during = self.run_tick(2.9, mission, state=state)
         self.assertEqual(len(arrived), 3)
         self.assertEqual(arrived[1].get("uid"), approaching[1].get("uid"))
-        self.assertNotEqual(arrived[1].find("point").get("lat"), approaching[1].find("point").get("lat"))
-        self.assertEqual(mission.sync.call_args_list[0].args[0], [])
-        active = mission.sync.call_args_list[1].args[0][0]
-        self.assertFalse(active["complete"])
-        self.assertNotIn(active["uid"], [event.get("uid") for event in arrived])
-        self.run_tick(3, mission)
+        self.assertEqual(arrived[1].find("point").attrib, approaching[1].find("point").attrib)
+        self.assertEqual(approaching[1].find("detail/color").get("argb"), "-65536")
+        for events in (arrived, during):
+            self.assertEqual(events[0].get("uid"), tracker.SANTA_UUID)
+            self.assertEqual(events[0].find("detail/usericon").get("iconsetpath"),
+                             "base64://" + tracker.tak_icon_b64(tracker.DELIVERING_ICON))
+            self.assertIsNone(events[0].find("detail/color"))
+            self.assertEqual(events[1].find("detail/color").get("argb"), "-256")
+            self.assertEqual(events[1].find("point").attrib, approaching[1].find("point").attrib)
+        self.assertEqual(arrived[2].get("type"), "t-x-d-d")
+        self.assertEqual(arrived[2].find("detail/link").get("uid"), tracker.RB_UUID)
+        self.assertEqual(len(during), 2)
+        self.assertTrue(all(call.args[0] == [] for call in mission.sync.call_args_list))
+        departed = self.run_tick(3, mission, state=state)
+        self.assertEqual([e.get("uid") for e in departed], [tracker.SANTA_UUID, tracker.NEXT_UUID, tracker.RB_UUID])
+        self.assertEqual(departed[0].find("detail/usericon").get("iconsetpath"),
+                         "base64://" + tracker.tak_icon_b64(tracker.SANTA_ICON_E))
+        self.assertEqual(departed[1].find("detail/color").get("argb"), "-65536")
+        self.assertNotEqual(departed[1].find("point").get("lat"), arrived[1].find("point").get("lat"))
         finished = mission.sync.call_args.args[0][0]
-        self.assertEqual(active["uid"], finished["uid"])
+        self.assertEqual(finished, visits(3)[0])
         self.assertTrue(finished["complete"])
+        self.assertNotIn(finished["uid"], [event.get("uid") for event in departed])
+
+    def test_restart_during_delivery_with_history_does_not_publish_active_stop(self):
+        mission = Mock()
+        events = self.run_tick(4.5, mission)
+        self.assertEqual(events[0].find("detail/usericon").get("iconsetpath"),
+                         "base64://" + tracker.tak_icon_b64(tracker.DELIVERING_ICON))
+        self.assertEqual(events[1].find("point").get("lat"), "42.000000")
+        self.assertEqual(events[1].find("detail/color").get("argb"), "-256")
+        self.assertEqual(events[2].find("detail/link").get("uid"), tracker.RB_UUID)
+        mission.sync.assert_called_once_with(visits(3))
+
+    def test_live_delivery_sprite_works_without_mission(self):
+        events = self.run_tick(2.5)
+        self.assertEqual(events[0].find("detail/usericon").get("iconsetpath"),
+                         "base64://" + tracker.tak_icon_b64(tracker.DELIVERING_ICON))
+        self.assertEqual(events[1].find("detail/color").get("argb"), "-256")
 
     def test_error_does_not_leak_history_and_offset_matches(self):
         mission = Mock()
