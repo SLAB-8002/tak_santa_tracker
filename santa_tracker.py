@@ -447,14 +447,6 @@ SANTA_ICON_W = (
     'SUVORK5CYII='
 )
 
-# Original 32x32 RGBA present sprite (transparent background, red and gold).
-PRESENT_ICON = (
-    "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAwElEQVR42mNgGAWDFfz_8fw_LkxNPXgd4C2pgBXj0oNL"
-    "PUUO-P-sC45_HXeDG4gNg-RAapD1UOwAkIHIGJcvYRibeqo6AIaPtiqiYFzqKHYALt_hcwBV0wBdHYAvG5HjAJKzJL6"
-    "sRy1MlAO-BPgRxLBsCQsNYvSMOmDoOGBAEyFytjuvbQJ3PYiNjNFDAF0eGaNnSaILIWo7gORScNQBow4YcAeslFPHid"
-    "EdgE_tqAOGrgPoVgeQ0jSjBI_2N7EBAPzL3rCgiISGAAAAAElFTkSuQmCC"
-)
-
 NORTH_POLE_LAT = 84.6
 NORTH_POLE_LON = 168
 
@@ -1177,12 +1169,11 @@ def build_delivery_cot(visit):
     detail = ET.SubElement(event, "detail")
     name = ", ".join(filter(None, [visit["name"], visit["region"]]))
     ET.SubElement(detail, "contact", {"callsign": name})
-    # White tint preserves the full-color embedded PNG. In-progress visits
-    # still use the stock yellow pin; the UID stays the same on departure.
-    ET.SubElement(detail, "color", {"argb": "-1" if complete else "-256"})
+    # Use stock TAK icons for mission content to isolate ATAK's historical
+    # Data Sync issue from embedded Base64 artwork. Keep the same visit UID.
+    ET.SubElement(detail, "color", {"argb": "-16711936" if complete else "-256"})
     ET.SubElement(detail, "usericon", {
-        "iconsetpath": ("base64://" + tak_icon_b64(PRESENT_ICON) if complete else
-                        "ad78aafb-83a6-4c07-b2b9-a897a8b6a38f/Markers/wht-circle.png")
+        "iconsetpath": "ad78aafb-83a6-4c07-b2b9-a897a8b6a38f/Markers/wht-circle.png"
     })
     if complete:
         remarks = (

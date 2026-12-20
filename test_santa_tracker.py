@@ -81,11 +81,13 @@ class IconTests(unittest.TestCase):
                 self.assertEqual(tracker.santa_icon_for_bearing(degrees), getattr(tracker, "SANTA_ICON_" + direction))
         self.assertEqual(tracker.tak_icon_b64(" +/8=\n"), "-_8")
 
-    def test_present_icon_is_transparent_rgba_png(self):
-        png = decode_icon("base64://" + tracker.tak_icon_b64(tracker.PRESENT_ICON))
-        self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
-        self.assertEqual(struct.unpack("!2I", png[16:24]), (32, 32))
-        self.assertEqual(png[25], 6)  # PNG RGBA color type
+    def test_backfill_package_contains_no_embedded_icons(self):
+        events = read_package(tracker.build_delivery_package(visits(4)))
+        self.assertEqual(len(events), 2)
+        for event in events:
+            self.assertEqual(event.find("detail/usericon").get("iconsetpath"),
+                             "ad78aafb-83a6-4c07-b2b9-a897a8b6a38f/Markers/wht-circle.png")
+            self.assertNotIn(b"base64://", ET.tostring(event))
 
 
 class DeliveryTests(unittest.TestCase):
@@ -130,10 +132,10 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(arrival.get("time"), arrival.get("start"))
         self.assertLess(arrival.get("time"), departure.get("time"))
         self.assertEqual(arrival.find("detail/color").get("argb"), "-256")
-        self.assertEqual(departure.find("detail/color").get("argb"), "-1")
-        self.assertFalse(arrival.find("detail/usericon").get("iconsetpath").startswith("base64://"))
-        self.assertEqual(departure.find("detail/usericon").get("iconsetpath"),
-                         "base64://" + tracker.tak_icon_b64(tracker.PRESENT_ICON))
+        self.assertEqual(departure.find("detail/color").get("argb"), "-16711936")
+        for event in (arrival, departure):
+            self.assertEqual(event.find("detail/usericon").get("iconsetpath"),
+                             "ad78aafb-83a6-4c07-b2b9-a897a8b6a38f/Markers/wht-circle.png")
         self.assertIn("Status: Delivering Toys", arrival.findtext("detail/remarks"))
         self.assertNotIn("Presents delivered", arrival.findtext("detail/remarks"))
         self.assertNotIn("Departure", arrival.findtext("detail/remarks"))
