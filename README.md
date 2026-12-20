@@ -12,34 +12,73 @@ This script pulls Santa’s live track + route metadata from a public Santa Trac
 
 ---
 
-## What it sends
+## Live stream vs. mission delivery history
 
-Each update interval, the script sends:
+The live CoT stream (UDP multicast, TCP, or TLS) contains only:
 
-1. **Santa marker** (`type="a-n-A-C"`, `uid="SANTA"`)
-   - Remarks include:
-     - `Presents Delivered: ...`
-     - `Next: <destination>`
+| Object | CoT type | UID |
+| --- | --- | --- |
+| Santa's current position | `a-n-A-C` | `SANTA` |
+| Next destination | `a-u-G` | `SANTA-NEXT` |
+| Range & Bearing to the next destination | `u-rb-a` | `SANTA-RB` |
 
-2. **Next destination marker** (`type="a-u-G"`)
-   - **UID is the destination raw id** (e.g. `"new_york"`), so it stays consistent while the script runs.
+The next destination and R&B use fixed UIDs, so a destination change
+moves the existing objects rather than leaving a trail of markers. Their
+stale times are short and refreshed by each update. Before takeoff, at
+the final destination, and on Ctrl+C, the next marker and arrow are
+force-deleted. Santa's live remarks show the next destination or flight
+status but no present counts.
 
-3. **Range & Bearing line** (`type="u-rb-a"`, persistent UID generated at startup)
-   - Links from Santa → next destination
-   - On Ctrl+C, the script sends a **forced delete** CoT (`type="t-x-d-d"`) to remove the R&B object.
+### Optional mission history
+
+Set `--mission` to the name of an **existing** TAK Server mission.
+Completed delivery stops are published exclusively to that mission, even
+when the live stream uses multicast or unencrypted TCP. Each green
+delivery marker contains:
+
+- City/region and position from the route;
+- Presents delivered at that stop (this stop's cumulative total minus the
+  previous stop's total);
+- Cumulative number of presents delivered;
+- Arrival and departure times in UTC.
+
+A delivery is complete at the scheduled departure time, not at arrival.
+The route's original ground time is preserved, and historical route
+schedules are shifted to the current takeoff just as for the live
+position. Launch and landing are not delivery stops. The same effective
+API clock, including `--time_offset`, drives both paths.
+
+The tracker reads existing mission CoTs using
+`GET /Marti/api/missions/{name}/cot`, then uploads a ZIP of only missing
+delivery CoTs using
+`PUT /Marti/api/missions/{name}/contents/missionpackage?creatorUid=SANTA`.
+TAK Server routes the package's CoTs into the mission. Visit UIDs are
+deterministic for a particular flight and stop, and distinct from the
+live UIDs. Restarting midway through the flight backfills missing stops
+without creating duplicate markers. The tracker checks readback on
+subsequent ticks and retries unconfirmed writes after 30 seconds.
+
+If the mission API fails, the tracker logs a warning and retries without
+broadcasting historical markers over the live connection. Omitting
+`--mission` runs live-only; delivery history is not sent anywhere. The
+tracker never creates or clears a mission automatically.
+
+See the [TAK Server API](https://docs.tak.gov/api/takserver) for the
+mission endpoints.
 
 ---
 
 ## Requirements
 
-- Python **3.10+** recommended (script uses modern typing)
+- Python **3.10+** recommended (annotations are deferred for compatibility with older Python versions)
   - Packages:
-    -  `requests`>=2.31.0 
+    - `requests` >= 2.31.0
+    - `cryptography` (when using PKCS#12 credentials)
 
 Install:
 
 ```bash
-python3 -m pip install requests
+python3 -m pip install requests cryptography
 ```
 
 ## Quick start
@@ -60,6 +99,45 @@ python3 santa_tracker.py --mode tls --host {takserver ip or hostname} --port 808
   --p12file /path/to/client.p12 --p12pass 'cert_password' \
   --interval 10
 ```
+
+### TAK Server with mission delivery history
+
+Create a uniquely named mission (e.g. `Santa Tracker 2026`) in your TAK
+Server or Data Sync client. Give the tracker identity permission to read
+and write the mission, and make it visible to the intended subscribers.
+Use a new mission for each flight or test so old history remains separate.
+
+The CoT and HTTPS connections have independent ports:
+
+```bash
+python3 santa_tracker.py --mode tls --host tak.example.com --port 8089 \
+  --cafile /path/to/ca.pem \
+  --p12file /path/to/client.p12 --p12pass 'cert_password' \
+  --mission 'Santa Tracker 2026' \
+  --mission-url https://tak.example.com:8443 --interval 10
+```
+
+For an existing unencrypted TCP feed, retain its configured stream port
+and use the same mission options and client certificate for the HTTPS
+API:
+
+```bash
+python3 santa_tracker.py --mode tcp --host tak.example.com --port 8087 \
+  --cafile /path/to/ca.pem \
+  --certfile /path/to/client.pem --keyfile /path/to/client.key \
+  --mission 'Santa Tracker 2026' --mission-url https://tak.example.com:8443
+```
+
+Use a mission API hostname matching the server's HTTPS certificate.
+`--mission-url` defaults to `https://HOST:8443` for TCP/TLS and is
+required for UDP multicast. It is an HTTPS origin, without the
+`/Marti/api` suffix. The API verifies the server using the supplied
+CA PEM or system trust. Do not use `--insecure` outside isolated testing.
+
+Before upgrading a running older version, stop it. Existing raw city-ID
+markers from that version may still be on clients; remove them manually
+or let them expire. The new version does not issue broad deletes for old
+city IDs, which might belong to unrelated objects.
 
 ## Usage
 
@@ -83,6 +161,8 @@ You will be asked to choose:
   - TLS (encrypted)
 - Update interval (seconds)
 - Network details (host, port, bind IP, etc.)
+- Playback time offset
+- Optional existing mission name, HTTPS API origin and client certificate
 
 This is useful for quick testing or one-off runs.
 
@@ -93,7 +173,7 @@ This is useful for quick testing or one-off runs.
 #### Full usage
 ```bash
 usage: santa_tracker.py [-h] [--interval INTERVAL] [--once] [--quiet] [--mode {udp-mcast,tcp,tls}] [--bind BIND] [--mcast MCAST] [--iface IFACE] [--port PORT] [--host HOST] [--cafile CAFILE] [--certfile CERTFILE] [--keyfile KEYFILE]
-                        [--insecure] [--p12file P12FILE] [--p12pass P12PASS] [--time_offset TIME_OFFSET]
+                        [--insecure] [--p12file P12FILE] [--p12pass P12PASS] [--time_offset TIME_OFFSET] [--mission MISSION] [--mission-url MISSION_URL]
 
 Google Santa Tracker -> CoT broadcaster (UDP/TCP/TLS)
 
@@ -117,6 +197,9 @@ options:
   --p12pass P12PASS     Password for --p12file (optional)
   --time_offset TIME_OFFSET 
                         Time offset in seconds applied to current time (negative delays Santa)
+  --mission MISSION     Existing TAK mission name for completed delivery history
+  --mission-url MISSION_URL
+                        TAK HTTPS API origin (defaults to https://HOST:8443)
 ```
 
 #### UDP Multicast (typical ATAK LAN setup)
@@ -184,5 +267,12 @@ python3 santa_tracker.py --mode udp-mcast --quiet
 
 Press Ctrl+C to stop the script.
 
-On exit, the script automatically sends a forced delete CoT (t-x-d-d) to remove the Range & Bearing line from TAK.
+On Ctrl+C, the tracker force-deletes the next destination marker and R&B arrow. The historical mission markers remain untouched. With `--once`, live markers are left to expire normally, and a submitted mission write is confirmed on a later run. A single-run API error returns a nonzero exit code.
 
+## Testing
+
+```bash
+python3 -m unittest -v test_santa_tracker
+```
+
+The tests use synthetic route data and mocked TAK Server responses to exercise timing, per-stop counts, mission ZIP payloads, restart backfill, retries, and live CoT isolation. A real-server validation is still needed: subscribe one TAK client to the test mission and leave a second client unsubscribed. Both should receive only the current live track, next destination, and R&B, while only mission subscribers see the green delivery markers. Restart the tracker and verify the mission marker count does not increase until another stop completes.

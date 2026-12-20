@@ -1,0 +1,217 @@
+import argparse
+import io
+import unittest
+from unittest.mock import Mock, patch
+import xml.etree.ElementTree as ET
+import zipfile
+
+import requests
+import santa_tracker as tracker
+
+
+TAKEOFF = 1_800_000_000_000
+MINUTE = 60_000
+
+
+def stop(uid, arrival, departure, count, lat, lon):
+    return {
+        "id": uid, "city": uid.title(), "region": "Test",
+        "arrival": TAKEOFF + arrival * MINUTE,
+        "departure": TAKEOFF + departure * MINUTE,
+        "presentsDelivered": count,
+        "location": {"lat": lat, "lng": lon},
+    }
+
+
+ROUTE = [
+    stop("takeoff", -1, 0, 0, 84.6, 168),
+    stop("alpha", 2, 3, 100, 40, 10),
+    stop("bravo", 4, 5, 450, 42, 20),
+    stop("landing", 6, 7, 450, 84.6, 168),
+]
+
+
+def visits(minutes, route=ROUTE, takeoff=TAKEOFF):
+    return list(tracker.completed_deliveries(route, takeoff + minutes * MINUTE, takeoff))
+
+
+def response(xml=b"<events/>", status=200):
+    r = Mock()
+    r.content = xml
+    r.status_code = status
+    if status >= 400:
+        r.raise_for_status.side_effect = requests.HTTPError(str(status))
+    return r
+
+
+def read_package(payload):
+    with zipfile.ZipFile(io.BytesIO(payload)) as z:
+        return [ET.fromstring(z.read(name)) for name in z.namelist() if name.endswith(".cot")]
+
+
+class DeliveryTests(unittest.TestCase):
+    def test_only_completed_stops_and_cumulative_deltas(self):
+        self.assertEqual(visits(2.9), [])
+        self.assertEqual([v["delivered"] for v in visits(3)], [100])
+        self.assertEqual([v["delivered"] for v in visits(5)], [100, 350])
+        self.assertEqual([v["cumulative"] for v in visits(8)], [100, 450])
+        self.assertEqual(visits(-0.1), [])
+        self.assertEqual(visits(5, list(reversed(ROUTE))), visits(5))
+
+    def test_historic_time_shift_matches_live_position(self):
+        now_takeoff = TAKEOFF + 365 * 24 * 60 * MINUTE
+        now = now_takeoff + 3 * MINUTE
+        result = visits(3, takeoff=now_takeoff)
+        self.assertEqual(result[0]["departure"], now)
+        self.assertEqual(tracker.santa_pos_from_route({"destinations": ROUTE}, now, now_takeoff)[3], 1)
+        self.assertNotEqual(result[0]["uid"], visits(3)[0]["uid"])
+        self.assertEqual(result, visits(3, takeoff=now_takeoff))
+
+    def test_invalid_cumulative_not_guessed(self):
+        broken = [dict(x) for x in ROUTE]
+        broken[2]["presentsDelivered"] = 90
+        with self.assertRaises(ValueError):
+            visits(5, broken)
+
+    def test_marker_package_xml(self):
+        completed = visits(5)
+        payload = tracker.build_delivery_package(completed)
+        with zipfile.ZipFile(io.BytesIO(payload)) as z:
+            manifest = ET.fromstring(z.read("MANIFEST/manifest.xml"))
+            self.assertEqual(len(manifest.findall("Contents/Content")), 2)
+        events = read_package(payload)
+        self.assertEqual([e.get("uid") for e in events], [v["uid"] for v in completed])
+        self.assertIn("Presents delivered here: 350", events[1].findtext("detail/remarks"))
+        self.assertIn("Total presents delivered: 450", events[1].findtext("detail/remarks"))
+        self.assertEqual(events[1].get("time"), tracker.iso_z(
+            tracker.datetime.fromtimestamp(completed[1]["departure"] / 1000, tracker.timezone.utc)))
+
+
+class MissionPublisherTests(unittest.TestCase):
+    def setUp(self):
+        self.session = Mock()
+        self.session.get.return_value = response()
+        self.session.put.return_value = response()
+        self.publisher = tracker.MissionPublisher("https://tak.example.com:8443", "Santa 2026", self.session, False)
+        self.completed = visits(5)
+
+    def test_rest_upload_and_restart_backfill(self):
+        existing = tracker.build_delivery_cot(self.completed[0])
+        root = ET.Element("events")
+        root.append(ET.fromstring(existing))
+        self.session.get.return_value = response(ET.tostring(root))
+        self.publisher.sync(self.completed)
+        self.assertEqual(self.session.get.call_args.args[0],
+                         "https://tak.example.com:8443/Marti/api/missions/Santa%202026/cot")
+        call = self.session.put.call_args
+        self.assertTrue(call.args[0].endswith("/contents/missionpackage"))
+        self.assertEqual(call.kwargs["params"], {"creatorUid": "SANTA"})
+        self.assertFalse(call.kwargs["allow_redirects"])
+        self.assertEqual([e.get("uid") for e in read_package(call.kwargs["data"])],
+                         [self.completed[1]["uid"]])
+        self.publisher.sync(self.completed)
+        self.session.put.assert_called_once()
+        root.append(ET.fromstring(tracker.build_delivery_cot(self.completed[1])))
+        self.session.get.return_value = response(ET.tostring(root))
+        self.publisher.sync(self.completed)
+        self.assertEqual(len(self.publisher.confirmed), 2)
+        self.publisher.sync(self.completed)
+        self.session.put.assert_called_once()
+
+    def test_ambiguous_write_retried_with_same_uids_after_delay(self):
+        self.session.put.side_effect = requests.Timeout()
+        with patch.object(tracker.time, "monotonic", return_value=100):
+            with self.assertRaises(requests.Timeout):
+                self.publisher.sync(self.completed)
+        first = read_package(self.session.put.call_args.kwargs["data"])
+        self.session.put.side_effect = None
+        with patch.object(tracker.time, "monotonic", return_value=105):
+            self.publisher.sync(self.completed)
+        self.session.put.assert_called_once()
+        with patch.object(tracker.time, "monotonic", return_value=131):
+            self.publisher.sync(self.completed)
+        self.assertEqual(self.session.put.call_count, 2)
+        self.assertEqual([e.get("uid") for e in first],
+                         [e.get("uid") for e in read_package(self.session.put.call_args.kwargs["data"])])
+
+    def test_bad_readback_never_uploads(self):
+        for r in (response(b"<html/>"), response(status=403), response(status=302)):
+            self.session.get.return_value = r
+            with self.assertRaises((ValueError, RuntimeError, requests.HTTPError)):
+                self.publisher.sync(self.completed)
+        self.session.put.assert_not_called()
+
+
+class ConfigurationTests(unittest.TestCase):
+    def test_separate_stream_and_api_ports(self):
+        with patch("sys.argv", ["santa_tracker.py", "--mode", "tcp", "--host", "tak.example.com",
+                                "--port", "8095", "--mission", "Santa 2026", "--p12file", "client.p12"]):
+            args = tracker.parse_args()
+        self.assertEqual(args.port, 8095)
+        self.assertEqual(args.mission_url, "https://tak.example.com:8443")
+
+    def test_mission_requires_cert_and_https_origin(self):
+        base = ["santa_tracker.py", "--mode", "tcp", "--host", "tak.example.com", "--mission", "Santa"]
+        for tail in ([], ["--certfile", "client.pem", "--mission-url", "http://tak.example.com"]):
+            with patch("sys.argv", base + tail), self.assertRaises(SystemExit):
+                tracker.parse_args()
+
+    def test_preflight_does_not_need_route(self):
+        result = Mock()
+        result.json.return_value = {"now": TAKEOFF - MINUTE, "takeoff": TAKEOFF, "duration": MINUTE}
+        with patch.object(tracker.requests, "get", return_value=result) as get:
+            lat, lon, alt, _, _, route, _ = tracker.get_santa_location_and_route()
+        get.assert_called_once()
+        self.assertEqual((lat, lon, alt), (tracker.NORTH_POLE_LAT, tracker.NORTH_POLE_LON, 0))
+        self.assertEqual(route, [])
+
+
+class LiveTests(unittest.TestCase):
+    def run_tick(self, minutes, mission=None, offset=0, state=None):
+        args = argparse.Namespace(time_offset=offset, verbose=False, interval=10)
+        now = TAKEOFF + minutes * MINUTE
+        info = {"now": now - offset * 1000, "takeoff": TAKEOFF, "duration": 7 * MINUTE}
+        position = tracker.santa_pos_from_route({"destinations": ROUTE}, now, TAKEOFF)
+        sender = Mock()
+        with patch.object(tracker, "get_santa_location_and_route", return_value=(*position, ROUTE, info)):
+            tracker.run_once(sender, args, mission, state)
+        return [ET.fromstring(c.args[0]) for c in sender.send.call_args_list]
+
+    def test_live_only_three_fixed_uids_and_no_counts(self):
+        mission = Mock()
+        first = self.run_tick(3.5, mission)
+        second = self.run_tick(5.5, mission)
+        for events in (first, second):
+            self.assertEqual([e.get("uid") for e in events],
+                             [tracker.SANTA_UUID, tracker.NEXT_UUID, tracker.RB_UUID])
+            self.assertEqual(events[2].find("detail/rangeUID").get("value"), tracker.NEXT_UUID)
+            self.assertNotIn("presents", ET.tostring(events[0]).decode().lower())
+        self.assertNotEqual(first[1].find("point").get("lat"), second[1].find("point").get("lat"))
+        self.assertEqual(len(mission.sync.call_args_list[0].args[0]), 1)
+        self.assertEqual(len(mission.sync.call_args_list[1].args[0]), 2)
+
+    def test_end_and_preflight_clear_next_and_arrow(self):
+        for minute in (-1, 7):
+            mission = Mock()
+            events = self.run_tick(minute, mission)
+            self.assertEqual(events[0].get("uid"), tracker.SANTA_UUID)
+            self.assertEqual([e.find("detail/link").get("uid") for e in events[1:]],
+                             [tracker.RB_UUID, tracker.NEXT_UUID])
+            if minute < 0:
+                mission.sync.assert_not_called()
+            else:
+                self.assertEqual(len(mission.sync.call_args.args[0]), 2)
+
+    def test_error_does_not_leak_history_and_offset_matches(self):
+        mission = Mock()
+        mission.sync.side_effect = requests.Timeout()
+        events = self.run_tick(3.1, mission, offset=-40)
+        self.assertEqual(len(events), 3)
+        self.assertEqual(len(mission.sync.call_args.args[0]), 1)
+
+    def test_no_mission_never_uploads_history(self):
+        self.assertEqual(len(self.run_tick(5.5)), 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

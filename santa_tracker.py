@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
+from getpass import getpass
+from io import BytesIO
 import math
 import os
 import requests
 import socket
 import ssl
+import sys
 import tempfile
 import time
 import uuid
 import xml.etree.ElementTree as ET
+import zipfile
+from urllib.parse import quote, urlsplit
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -23,15 +30,13 @@ SANTA_INFO_URL = (
     "?client=web&language=en&fingerprint=&routeOffset=0&streamOffset=0"
 )
 
-VISITED_PUSH_DONE = False
-
 DEFAULT_MULTICAST_IP = "239.2.3.1"
 DEFAULT_PORT = 6969
 
-# UUIDs for Santa and for persistent destination markers while script runs
+# Fixed live UIDs; delivery markers use separate, season-specific UIDs.
 SANTA_UUID = "SANTA"
-DESTINATION_UUIDS = {}   # raw_id -> UUID
-RB_UUID = str(uuid.uuid4())  # single persistent Range & Bearing line UID
+NEXT_UUID = "SANTA-NEXT"
+RB_UUID = "SANTA-RB"
 
 NORTH_POLE_LAT = 84.6
 NORTH_POLE_LON = 168
@@ -69,6 +74,37 @@ STATE_PROVINCE_CODES = {
     "quebec": "QC", "saskatchewan": "SK",
     "northwest territories": "NT", "nunavut": "NU", "yukon": "YT",
 }
+
+
+def materialize_p12_to_pem(p12file, p12pass):
+    """Extract a client identity and chain into private temporary PEM files."""
+    try:
+        from cryptography.hazmat.primitives.serialization import Encoding, PrivateFormat, NoEncryption
+        from cryptography.hazmat.primitives.serialization.pkcs12 import load_key_and_certificates
+    except ImportError as e:
+        raise RuntimeError("PKCS#12 requires the cryptography package") from e
+
+    key, cert, extras = load_key_and_certificates(
+        Path(p12file).read_bytes(), p12pass.encode("utf-8") if p12pass else None
+    )
+    if key is None or cert is None:
+        raise ValueError("PKCS#12 must contain a private key and certificate")
+
+    cert_pem = cert.public_bytes(Encoding.PEM)
+    for extra in extras or []:
+        cert_pem += extra.public_bytes(Encoding.PEM)
+    key_pem = key.private_bytes(Encoding.PEM, PrivateFormat.TraditionalOpenSSL, NoEncryption())
+    paths = []
+    try:
+        for contents in (cert_pem, key_pem):
+            with tempfile.NamedTemporaryFile("wb", delete=False, suffix=".pem") as f:
+                paths.append(f.name)
+                f.write(contents)
+    except BaseException:
+        for path in paths:
+            Path(path).unlink(missing_ok=True)
+        raise
+    return tuple(paths)
 
 
 # ---------------------------------------------------------------------------
@@ -222,8 +258,12 @@ class TlsSender(SenderBase):
         self._p12_temp_files: list[str] = []
 
     def open(self):
-        self._build_context()
-        self._connect()
+        try:
+            self._build_context()
+            self._connect()
+        except BaseException:
+            self.close()
+            raise
 
     def _build_context(self):
         # Server verification behavior:
@@ -249,49 +289,9 @@ class TlsSender(SenderBase):
         self.ctx = ctx
 
     def _materialize_p12_to_pem(self, p12file: str, p12pass: str | None) -> tuple[str, str]:
-        """
-        Convert .p12/.pfx into temp PEM files (cert + key) for ssl.load_cert_chain().
-        Returns (cert_pem_path, key_pem_path).
-        """
-        try:
-            from cryptography.hazmat.primitives.serialization import (
-                Encoding,
-                PrivateFormat,
-                NoEncryption,
-            )
-            from cryptography.hazmat.primitives.serialization.pkcs12 import load_key_and_certificates
-        except ImportError as e:
-            raise RuntimeError(
-                "PKCS#12 client cert requires the 'cryptography' package. Install with: pip install cryptography"
-            ) from e
-
-        p12_bytes = Path(p12file).read_bytes()
-        password_bytes = p12pass.encode("utf-8") if p12pass else None
-
-        key, cert, _extras = load_key_and_certificates(p12_bytes, password_bytes)
-        if key is None or cert is None:
-            raise ValueError(f"PKCS#12 file did not contain both private key and certificate: {p12file}")
-
-        key_pem = key.private_bytes(
-            encoding=Encoding.PEM,
-            format=PrivateFormat.TraditionalOpenSSL,
-            encryption_algorithm=NoEncryption(),
-        )
-        cert_pem = cert.public_bytes(Encoding.PEM)
-
-        # Write temp files (delete=False avoids Windows file-lock issues)
-        key_tf = tempfile.NamedTemporaryFile("wb", delete=False, suffix=".key.pem")
-        cert_tf = tempfile.NamedTemporaryFile("wb", delete=False, suffix=".crt.pem")
-        try:
-            key_tf.write(key_pem); key_tf.flush()
-            cert_tf.write(cert_pem); cert_tf.flush()
-        finally:
-            key_tf.close()
-            cert_tf.close()
-
-        # Track paths for cleanup
-        self._p12_temp_files.extend([key_tf.name, cert_tf.name])
-        return cert_tf.name, key_tf.name
+        cert_path, key_path = materialize_p12_to_pem(p12file, p12pass)
+        self._p12_temp_files.extend([cert_path, key_path])
+        return cert_path, key_path
 
     def _connect(self):
         self.close()
@@ -476,7 +476,6 @@ def resolve_destination(dest: dict):
     {name, lat, lon, admin1, country_code}
     """
     raw_id = dest.get("id") or "landing"
-    print(f"[DEST RAW_ID] {raw_id}")
 
     coords = dest_coords_from_obj(dest)
     if coords:
@@ -495,7 +494,6 @@ def resolve_destination(dest: dict):
         }
 
     # No coordinates available from API object -> strict mode: do not guess
-    print(f"[DEST NO COORDS] {raw_id}")
     return None
 
 def gc_step(lat1, lon1, lat2, lon2, step_m):
@@ -552,27 +550,16 @@ def santa_pos_from_route(
     if not dests:
         raise RuntimeError("Route has no destinations/stops")
 
-    dests = sorted(dests, key=lambda d: int(d.get("arrival", 0) or 0))
+    dests = _sorted_dests(dests)
 
     def get_latlon(d):
         loc = d.get("location") or {}
         return float(loc["lat"]), float(loc.get("lng", loc.get("lon")))
 
-    def get_arr_dep(d):
-        arr = int(d.get("arrival", 0) or 0)
-        dep = int(d.get("departure", arr) or arr)
-        return arr, dep
-
-    # Optional: shift a "historic year" schedule to this year's takeoff
-    shift = 0
-    if takeoff_ms:
-        first_arr, first_dep = get_arr_dep(dests[0])
-        if abs(first_dep - int(takeoff_ms)) > 7 * 24 * 3600 * 1000:
-            shift = int(takeoff_ms) - first_dep
+    shift = _compute_shift_ms(dests, takeoff_ms)
 
     def shifted_arr_dep(d):
-        arr, dep = get_arr_dep(d)
-        return arr + shift, dep + shift
+        return _shifted_arr_dep_ms(d, shift)
 
     now_ms = int(now_ms)
 
@@ -628,6 +615,9 @@ def get_santa_location_and_route(time_offset_s: int = 0):
     now_ms = int(info.get("now", 0)) + (int(time_offset_s) * 1000)
     takeoff_ms = int(info.get("takeoff", 0)) if info.get("takeoff") else None
 
+    if not api_is_live(dict(info, now=now_ms)):
+        return NORTH_POLE_LAT, NORTH_POLE_LON, 0.0, 0, 0, [], info
+
     route_url = (info.get("route") or [None])[0]
     if not route_url:
         raise RuntimeError("No route URL in info JSON")
@@ -642,49 +632,10 @@ def get_santa_location_and_route(time_offset_s: int = 0):
 
     lat, lon, hae_m, idx, next_idx = santa_pos_from_route(route_data, now_ms, takeoff_ms=takeoff_ms)
 
-    return lat, lon, hae_m, idx, next_idx, destinations, info
-
-def get_route_destinations(info_json):
-    routes = info_json.get("route") or []
-    if not routes:
-        raise RuntimeError("No 'route' URLs found in info JSON.")
-
-    route_url = routes[0]
-    resp = requests.get(route_url, timeout=10)
-    resp.raise_for_status()
-    route_data = resp.json()
-
-    destinations = route_data.get("destinations") or route_data.get("stops") or []
-    if not destinations:
-        raise RuntimeError("No 'destinations' or 'stops' found in route JSON.")
-    return destinations
-
-
-def get_presents_status(info_json):
-    destinations = get_route_destinations(info_json)
-    final_total = destinations[-1].get("presentsDelivered")
-
-    now_ms = info_json.get("now")
-    takeoff_ms = info_json.get("takeoff")
-    duration_ms = info_json.get("duration") or 1
-
-    if now_ms is None or takeoff_ms is None:
-        return final_total, 0, destinations
-
-    frac = (now_ms - takeoff_ms) / duration_ms
-
-    if frac <= 0:
-        idx = 0
-    elif frac >= 1:
-        idx = len(destinations) - 1
-    else:
-        idx = int(frac * (len(destinations) - 1))
-
-    idx = max(0, min(idx, len(destinations) - 1))
-    return destinations[idx].get("presentsDelivered"), idx, destinations
+    return lat, lon, hae_m, idx, next_idx, _sorted_dests(destinations), info
 
 # ---------------------------------------------------------------------------
-# Presents interpolation helpers
+# Route timing helpers (shared by live position and mission history)
 # ---------------------------------------------------------------------------
 
 def _sorted_dests(destinations: list[dict]) -> list[dict]:
@@ -707,61 +658,181 @@ def _compute_shift_ms(dests: list[dict], takeoff_ms: int | None) -> int:
     return 0
 
 def _shifted_arr_dep_ms(d: dict, shift_ms: int) -> tuple[int, int]:
-    arr = int(d.get("arrival", 0) or 0) + shift_ms
-    dep = int(d.get("departure", arr) or arr) + shift_ms
-    return arr, dep
+    arr = int(d.get("arrival", 0) or 0)
+    dep = int(d.get("departure", arr) or arr)
+    return arr + shift_ms, dep + shift_ms
 
-def presents_dynamic_live(destinations: list[dict], idx: int, next_idx: int, now_ms: int, takeoff_ms: int | None) -> int:
+def completed_deliveries(destinations, now_ms, takeoff_ms):
+    """Yield completed route stops with per-stop and cumulative present counts.
+
+    The route provides cumulative values, not individual city totals.
+    Launch and landing are delivery-free routing endpoints. The arrival and
+    departure schedule is already inclusive of ground time.
     """
-    Smoothly increases presents from:
-      X = presents at current idx
-      Y = presents at next_idx
-    over time from:
-      t0 = departure(current)
-      t1 = arrival(next) + 60s
-    Clamped so:
-      - before t0 => X
-      - after t1 => Y
-    """
+    if not takeoff_ms or now_ms < takeoff_ms:
+        return
     dests = _sorted_dests(destinations)
-    if not dests:
-        return 0
+    shift = _compute_shift_ms(dests, takeoff_ms)
+    previous = 0
+    for i, dest in enumerate(dests):
+        arrival, departure = _shifted_arr_dep_ms(dest, shift)
+        if departure > now_ms:
+            break
+        if not dest.get("arrival") or departure < arrival:
+            raise ValueError("Invalid route arrival/departure for stop %s" % i)
+        raw_id = str(dest.get("id") or "")
+        if raw_id.lower() == "landing":
+            continue
+        # Never invent a count if upstream data is incomplete or inconsistent.
+        try:
+            cumulative = int(dest.get("presentsDelivered", 0) if raw_id.lower() in ("takeoff", "launch")
+                             else dest["presentsDelivered"])
+        except (KeyError, ValueError, TypeError) as e:
+            raise ValueError("Missing or invalid cumulative presents for stop %s" % i) from e
+        if cumulative < previous:
+            raise ValueError("Cumulative presents decreased at stop %s" % i)
+        delivered = cumulative - previous
+        previous = cumulative
+        if raw_id.lower() in ("takeoff", "launch"):
+            continue
+        coords = dest_coords_from_obj(dest)
+        if not coords or not (-90 <= coords[0] <= 90 and -180 <= coords[1] <= 180):
+            raise ValueError("Missing or invalid coordinates for completed stop %s" % i)
+        # Arrival offset relative to takeoff remains stable across historic-route
+        # shifts; raw ID and time distinguish repeat visits to a city.
+        key = f"tak-santa-tracker:{takeoff_ms}:{arrival - takeoff_ms}:{raw_id}"
+        uid = "SANTA-VISIT-" + str(uuid.uuid5(uuid.NAMESPACE_URL, key))
+        yield {
+            "uid": uid,
+            "name": dest.get("city") or format_destination_name(raw_id or f"stop_{i}"),
+            "region": dest.get("region") or "",
+            "lat": coords[0], "lon": coords[1],
+            "arrival": arrival, "departure": departure,
+            "delivered": delivered, "cumulative": cumulative,
+        }
 
-    idx = max(0, min(idx, len(dests) - 1))
-    next_idx = max(0, min(next_idx, len(dests) - 1))
 
-    # If there's no "next", just return current
-    if next_idx == idx:
-        return int(dests[idx].get("presentsDelivered", 0) or 0)
+def build_delivery_cot(visit):
+    """Build a durable, mission-only delivery marker, not a live GOTO."""
+    arrival = datetime.fromtimestamp(visit["arrival"] / 1000, timezone.utc)
+    departure = datetime.fromtimestamp(visit["departure"] / 1000, timezone.utc)
+    # Keep the mission marker drawable well beyond the current flight.
+    stale = max(departure, datetime.now(timezone.utc)) + timedelta(days=365)
+    event = ET.Element("event", {
+        "version": "2.0", "uid": visit["uid"], "type": "a-u-G",
+        "time": iso_z(departure), "start": iso_z(arrival), "stale": iso_z(stale),
+        "how": "m-g",
+    })
+    ET.SubElement(event, "point", {
+        "lat": f"{visit['lat']:.6f}", "lon": f"{visit['lon']:.6f}",
+        "hae": "0", "ce": "9999999.0", "le": "9999999.0",
+    })
+    detail = ET.SubElement(event, "detail")
+    name = ", ".join(filter(None, [visit["name"], visit["region"]]))
+    ET.SubElement(detail, "contact", {"callsign": name})
+    ET.SubElement(detail, "color", {"argb": "-16711936"})
+    ET.SubElement(detail, "usericon", {
+        "iconsetpath": "ad78aafb-83a6-4c07-b2b9-a897a8b6a38f/Markers/wht-circle.png"
+    })
+    ET.SubElement(detail, "remarks").text = (
+        f"Presents delivered here: {visit['delivered']:,}\n"
+        f"Total presents delivered: {visit['cumulative']:,}\n"
+        f"Arrival (UTC): {iso_z(arrival)}\n"
+        f"Departure (UTC): {iso_z(departure)}"
+    )
+    return ET.tostring(event, encoding="utf-8", xml_declaration=True)
 
-    shift_ms = _compute_shift_ms(dests, takeoff_ms)
 
-    cur = dests[idx]
-    nxt = dests[next_idx]
+def build_delivery_package(visits):
+    """TAK mission package ZIP containing one .cot per completed stop."""
+    manifest = ET.Element("MissionPackageManifest", {"version": "2"})
+    config = ET.SubElement(manifest, "Configuration")
+    ET.SubElement(config, "Parameter", {"name": "name", "value": "Santa deliveries"})
+    ET.SubElement(config, "Parameter", {"name": "uid", "value": str(uuid.uuid4())})
+    contents = ET.SubElement(manifest, "Contents")
+    buffer = BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as package:
+        for visit in visits:
+            filename = f"{visit['uid']}.cot"
+            item = ET.SubElement(contents, "Content", {"zipEntry": filename, "ignore": "false"})
+            ET.SubElement(item, "Parameter", {"name": "uid", "value": visit["uid"]})
+            package.writestr(filename, build_delivery_cot(visit))
+        package.writestr("MANIFEST/manifest.xml", ET.tostring(manifest, encoding="utf-8", xml_declaration=True))
+    return buffer.getvalue()
 
-    x = int(cur.get("presentsDelivered", 0) or 0)
-    y = int(nxt.get("presentsDelivered", x) or x)
 
-    _cur_arr, cur_dep = _shifted_arr_dep_ms(cur, shift_ms)
-    nxt_arr, _nxt_dep = _shifted_arr_dep_ms(nxt, shift_ms)
+class MissionPublisher:
+    """Write only to an existing TAK Server mission via its HTTPS API.
 
-    t0 = cur_dep
-    t1 = nxt_arr + 60_000  # + 1 minute on the ground at next stop
+    The server is the durable history. Confirm UIDs by reading mission CoT;
+    stable UIDs and delayed retries handle restarts and ambiguous responses.
+    """
+    def __init__(self, base_url, name, session, verbose=True, retry_seconds=30):
+        self.url = base_url.rstrip("/") + "/Marti/api/missions/" + quote(name, safe="")
+        self.session = session
+        self.verbose = verbose
+        self.retry_seconds = retry_seconds
+        self.confirmed = set()
+        self.attempted = {}
 
-    if t1 <= t0:
-        return y
+    @staticmethod
+    def check_response(response):
+        response.raise_for_status()
+        if not 200 <= response.status_code < 300:
+            raise RuntimeError(f"Unexpected mission API HTTP status {response.status_code}")
 
-    t = (now_ms - t0) / (t1 - t0)
-    t = max(0.0, min(1.0, float(t)))
+    def sync(self, visits):
+        pending = [v for v in visits if v["uid"] not in self.confirmed]
+        if not pending:
+            return
+        response = self.session.get(self.url + "/cot", timeout=5, allow_redirects=False)
+        self.check_response(response)
+        root = ET.fromstring(response.content)
+        if root.tag != "events":
+            raise ValueError("Unexpected mission CoT response; expected <events>")
+        self.confirmed.update(e.attrib["uid"] for e in root.findall("event") if "uid" in e.attrib)
+        for uid in self.confirmed:
+            self.attempted.pop(uid, None)
+        now = time.monotonic()
+        pending = [v for v in pending if v["uid"] not in self.confirmed
+                   and now - self.attempted.get(v["uid"], float("-inf")) >= self.retry_seconds]
+        if not pending:
+            return
+        payload = build_delivery_package(pending)
+        # Record attempt before sending: a timeout may mean the write succeeded.
+        for visit in pending:
+            self.attempted[visit["uid"]] = now
+        response = self.session.put(
+            self.url + "/contents/missionpackage",
+            params={"creatorUid": SANTA_UUID}, data=payload,
+            headers={"Content-Type": "application/zip"},
+            timeout=10, allow_redirects=False,
+        )
+        self.check_response(response)
+        if self.verbose:
+            print(f"[MISSION] Submitted {len(pending)} completed delivery marker(s); awaiting readback")
 
-    return int(round(lerp(x, y, t)))
+
+def open_mission_publisher(args, stack):
+    if not args.mission:
+        return None
+    session = stack.enter_context(requests.Session())
+    session.verify = False if args.insecure else (args.cafile or True)
+    if args.p12file:
+        cert, key = materialize_p12_to_pem(args.p12file, args.p12pass)
+        stack.callback(Path(cert).unlink, missing_ok=True)
+        stack.callback(Path(key).unlink, missing_ok=True)
+        session.cert = (cert, key)
+    else:
+        session.cert = (args.certfile, args.keyfile) if args.keyfile else args.certfile
+    return MissionPublisher(args.mission_url, args.mission, session, args.verbose)
 
 # ---------------------------------------------------------------------------
 # CoT builders (kept as your working versions)
 # ---------------------------------------------------------------------------
 
-def build_santa_cot(lat, lon, hae_m, presents_delivered, next_display, uid, time_offset, stale_minutes=5):
-    now = datetime.now(timezone.utc) + timedelta(seconds=time_offset)
+def build_santa_cot(lat, lon, hae_m, next_display, uid, stale_minutes=5):
+    now = datetime.now(timezone.utc)
     time_str = iso_z(now)
     stale = iso_z(now + timedelta(minutes=stale_minutes))
 
@@ -794,15 +865,15 @@ def build_santa_cot(lat, lon, hae_m, presents_delivered, next_display, uid, time
     ET.SubElement(detail, "contact", {"callsign": "SANTA"})
 
     remarks = ET.SubElement(detail, "remarks")
-    remarks.text = f"Presents Delivered: {presents_delivered:,}\nNext: {next_display}"
+    remarks.text = f"Next: {next_display}"
 
     return ET.tostring(event, encoding="utf-8", xml_declaration=True).decode("utf-8")
 
 
-def build_goto_cot(dest_info, uid, time_offset, stale_hours=24):
-    now = datetime.now(timezone.utc) + timedelta(seconds=time_offset)
+def build_goto_cot(dest_info, uid, stale_minutes=1):
+    now = datetime.now(timezone.utc)
     time_str = iso_z(now)
-    stale = iso_z(now + timedelta(hours=stale_hours))
+    stale = iso_z(now + timedelta(minutes=stale_minutes))
 
     name = dest_info["name"]
     admin1 = dest_info.get("admin1") or ""
@@ -846,7 +917,7 @@ def build_goto_cot(dest_info, uid, time_offset, stale_hours=24):
     return ET.tostring(event, encoding="utf-8", xml_declaration=True).decode("utf-8")
 
 
-def build_rb_cot(origin_lat, origin_lon, origin_hae, dest_info, parent_uid, range_uid, uid, time_offset, stale_minutes=1):
+def build_rb_cot(origin_lat, origin_lon, origin_hae, dest_info, parent_uid, range_uid, uid, stale_minutes=1):
     dest_lat = dest_info["lat"]
     dest_lon = dest_info["lon"]
     dest_hae = 0.0
@@ -856,7 +927,7 @@ def build_rb_cot(origin_lat, origin_lon, origin_hae, dest_info, parent_uid, rang
         dest_lat, dest_lon, dest_hae
     )
 
-    now = datetime.now(timezone.utc) + timedelta(seconds=time_offset)
+    now = datetime.now(timezone.utc)
     time_str = iso_z(now)
     stale = iso_z(now + timedelta(minutes=stale_minutes))
 
@@ -923,14 +994,6 @@ def build_delete_cot(tgt_uid: str, stale_seconds: int = 5) -> str:
         "how": "m-g",
     })
 
-    detail = ET.SubElement(event, "detail")
-    ET.SubElement(detail, "link", {
-        "uid": tgt_uid,                    # target object UID to delete
-        "type": "none",
-        "relation": "none",
-    })
-    ET.SubElement(detail, "__forcedelete")
-
     ET.SubElement(event, "point", {
         "lat": "0.0",
         "lon": "0.0",
@@ -939,6 +1002,14 @@ def build_delete_cot(tgt_uid: str, stale_seconds: int = 5) -> str:
         "le": "9999999.0",
     })
 
+    detail = ET.SubElement(event, "detail")
+    ET.SubElement(detail, "link", {
+        "uid": tgt_uid,                    # target object UID to delete
+        "type": "none",
+        "relation": "none",
+    })
+    ET.SubElement(detail, "__forcedelete")
+
     # Match the no-newline, no-extra-whitespace style of your example
     return ET.tostring(event, encoding="utf-8", xml_declaration=True).decode("utf-8")
 
@@ -946,124 +1017,66 @@ def build_delete_cot(tgt_uid: str, stale_seconds: int = 5) -> str:
 # Core loop
 # ---------------------------------------------------------------------------
 
-def run_once(sender: SenderBase, args):
-    # Fetch API once per tick
-    lat_api, lon_api, hae_api, idx_api, next_idx, destinations, info = get_santa_location_and_route(
+def clear_next_destination(sender):
+    # Delete the arrow first so it no longer references a removed marker.
+    for uid in (RB_UUID, NEXT_UUID):
+        sender.send(build_delete_cot(uid))
+
+
+def run_once(sender: SenderBase, args, mission=None, state=None):
+    if state is None:
+        state = {}
+    lat, lon, hae_m, idx, next_idx, destinations, info = get_santa_location_and_route(
         time_offset_s=args.time_offset
     )
+    # Use exactly the same playback clock for flight and mission history.
+    now_ms = int(info["now"]) + args.time_offset * 1000
+    effective_info = dict(info, now=now_ms)
+    live = api_is_live(effective_info)
+    takeoff_ms = int(info["takeoff"]) if info.get("takeoff") else None
+    dests = _sorted_dests(destinations)
+    dest_info = None
 
-    live = api_is_live(info)
-
-    # --- PRE-LIVE ---
     if not live:
-        lat, lon = NORTH_POLE_LAT, NORTH_POLE_LON
-        presents_now = 0
-        next_display = format_countdown(info)
-        hae_m = 0.0
-
-        santa_cot = build_santa_cot(lat, lon, hae_m, presents_now, next_display, uid=SANTA_UUID)
-        sender.send(santa_cot)
-
-        if args.verbose:
-            print(f"[Santa] PRE-LIVE {lat:.6f},{lon:.6f}  next={next_display}")
-
-        # clear lingering RB
-        try:
-            sender.send(build_delete_cot(RB_UUID))
-        except Exception:
-            pass
-
-        return
-
-    # --- LIVE MODE ---
-    lat, lon, hae_m = lat_api, lon_api, hae_api
-    idx = idx_api
-
-    takeoff_ms = int(info.get("takeoff", 0)) if info.get("takeoff") else None
-
-    # 1) Dynamic presents ramp X->Y until next arrival + 1 minute
-    now_ms = int((datetime.now(timezone.utc) + timedelta(seconds=args.time_offset)).timestamp() * 1000)
-
-    presents_now = presents_dynamic_live(
-        destinations=destinations,
-        idx=idx_api,
-        next_idx=next_idx,
-        now_ms=now_ms,
-        takeoff_ms=takeoff_ms,
-    )
-
-    # 2) One-time push of visited locations
-    global VISITED_PUSH_DONE
-    if not VISITED_PUSH_DONE:
-        # If Santa is on the ground at idx, include idx as "visited".
-        include_current = (hae_m <= 1.0)  # meters; route uses 0.0 on ground
-        visited_upto = idx + (1 if include_current else 0)
-
-        dests_sorted = _sorted_dests(destinations)
-
-        for i in range(0, visited_upto):
-            d = dests_sorted[i]
-            raw_id = d.get("id") or f"visited_{i}"
-            di = resolve_destination(d)
-            if not di:
-                continue
-            sender.send(build_goto_cot(di, uid=raw_id, time_offset=args.time_offset))
-
-        VISITED_PUSH_DONE = True
-        if args.verbose:
-            print(f"[BOOT] Pushed {max(0, visited_upto)} visited locations (include_current={include_current})")
-
-    # --- next destination display + markers (your existing logic) ---
-    if destinations and idx < len(destinations) - 1:
-        next_dest_obj = destinations[next_idx]
+        lat, lon, hae_m = NORTH_POLE_LAT, NORTH_POLE_LON, 0.0
+        next_display = format_countdown(effective_info)
+    elif idx != next_idx:
+        next_dest_obj = dests[next_idx]
+        dest_info = resolve_destination(next_dest_obj)
+        next_display = (", ".join(filter(None, [
+            dest_info["name"], abbrev_state_or_province(dest_info.get("admin1") or "",
+                                                       dest_info.get("country_code") or ""),
+            dest_info.get("country_code")
+        ])) if dest_info else format_destination_name(next_dest_obj.get("id") or "landing"))
     else:
-        next_dest_obj = {"id": "landing"}
+        next_display = "Flight complete"
 
-    raw_next_id = next_dest_obj.get("id") or "landing"
-    pretty_next_name = format_destination_name(raw_next_id)
-
-    dest_info = resolve_destination(next_dest_obj)
-
-    if dest_info:
-        admin1 = dest_info.get("admin1") or ""
-        country_code = dest_info.get("country_code") or ""
-        admin1_display = abbrev_state_or_province(admin1, country_code)
-
-        parts = [dest_info["name"]]
-        if admin1_display:
-            parts.append(admin1_display)
-        if country_code:
-            parts.append(country_code)
-        next_display = ", ".join(parts)
-    else:
-        next_display = pretty_next_name
-
-    santa_cot = build_santa_cot(lat, lon, hae_m, presents_now, next_display, uid=SANTA_UUID, time_offset=args.time_offset)
-    sender.send(santa_cot)
-
+    # Transport contains only the live track and a single reusable next/R&B.
+    sender.send(build_santa_cot(lat, lon, hae_m, next_display, uid=SANTA_UUID))
     if args.verbose:
-        print(f"[Santa] {lat:.6f},{lon:.6f}  presents={presents_now:,}  next={next_display}")
+        print(f"[Santa] {lat:.6f},{lon:.6f} next={next_display}")
 
     if dest_info:
-        dest_uid = raw_next_id
+        stale_minutes = max(1, args.interval * 3 / 60)
+        sender.send(build_goto_cot(dest_info, uid=NEXT_UUID, stale_minutes=stale_minutes))
+        sender.send(build_rb_cot(
+            lat, lon, hae_m, dest_info, parent_uid=SANTA_UUID,
+            range_uid=NEXT_UUID, uid=RB_UUID, stale_minutes=stale_minutes
+        ))
+        state["next_active"] = True
+    elif state.get("next_active", True):
+        clear_next_destination(sender)
+        state["next_active"] = False
 
-        goto_cot = build_goto_cot(dest_info, uid=dest_uid, time_offset=args.time_offset)
-        sender.send(goto_cot)
+    # Never use the live sender for historical data, even on API failure.
+    if mission and live:
+        try:
+            mission.sync(list(completed_deliveries(dests, now_ms, takeoff_ms)))
+        except (requests.RequestException, ET.ParseError, ValueError, RuntimeError) as e:
+            print(f"[MISSION] Delivery sync failed; will retry: {e}", file=sys.stderr)
+            return False
+    return True
 
-        rb_cot = build_rb_cot(
-            origin_lat=lat,
-            origin_lon=lon,
-            origin_hae=hae_m,
-            dest_info=dest_info,
-            parent_uid=SANTA_UUID,
-            range_uid=dest_uid,
-            uid=RB_UUID,
-            time_offset=args.time_offset
-        )
-        sender.send(rb_cot)
-
-        if args.verbose:
-            print(f"[GOTO] uid={dest_uid}  {dest_info['lat']:.6f},{dest_info['lon']:.6f}")
 
 def prompt_runtime_config() -> argparse.Namespace:
     print("No --mode specified. Configure output:\n")
@@ -1079,6 +1092,9 @@ def prompt_runtime_config() -> argparse.Namespace:
     ns.interval = interval
     ns.once = False
     ns.verbose = True
+    ns.time_offset = int(input("Playback time offset seconds [0]: ").strip() or "0")
+    ns.mission = None
+    ns.mission_url = None
 
     # defaults
     ns.mode = None
@@ -1138,7 +1154,7 @@ def prompt_runtime_config() -> argparse.Namespace:
         elif client_choice == "3":
             ns.p12file = input("Client P12/PFX path: ").strip() or None
             # password optional; allow empty for no password
-            ns.p12pass = input("P12 password (optional): ").strip() or None
+            ns.p12pass = getpass("P12 password (optional): ") or None
         elif client_choice != "1":
             raise SystemExit("Invalid client auth selection")
 
@@ -1152,15 +1168,53 @@ def prompt_runtime_config() -> argparse.Namespace:
     else:
         raise SystemExit("Invalid selection")
 
-    # --- Keep runtime prompt behavior consistent with CLI validation ---
-    if getattr(ns, "keyfile", None) and not getattr(ns, "certfile", None):
-        raise SystemExit("--keyfile requires --certfile")
-    if getattr(ns, "p12pass", None) and not getattr(ns, "p12file", None):
-        raise SystemExit("--p12pass requires --p12file")
-    if getattr(ns, "certfile", None) and getattr(ns, "p12file", None):
-        raise SystemExit("Use either PEM (--certfile/--keyfile) OR PKCS#12 (--p12file), not both")
+    ns.mission = input("Existing TAK mission name for delivery history (blank for live only): ").strip() or None
+    if ns.mission:
+        default_url = f"https://{ns.host}:8443" if ns.host else ""
+        ns.mission_url = input(f"TAK HTTPS API base URL [{default_url}]: ").strip() or default_url
+        if not (ns.certfile or ns.p12file):
+            print("Mission API client authentication:")
+            client_choice = input("1) PEM certificate/key  2) PKCS#12 [2]: ").strip() or "2"
+            if client_choice == "1":
+                ns.certfile = input("Client cert path (PEM): ").strip() or None
+                ns.keyfile = input("Client key path (PEM): ").strip() or None
+            elif client_choice == "2":
+                ns.p12file = input("Client P12/PFX path: ").strip() or None
+                ns.p12pass = getpass("P12 password (optional): ") or None
+            else:
+                raise SystemExit("Invalid client auth selection")
+        if not ns.cafile:
+            ns.cafile = input("Mission API CA PEM path (blank for system trust): ").strip() or None
 
+    validate_config(ns)
     return ns
+
+
+def validate_config(args):
+    if not math.isfinite(args.interval) or args.interval <= 0:
+        raise SystemExit("--interval must be positive")
+    if args.keyfile and not args.certfile:
+        raise SystemExit("--keyfile requires --certfile")
+    if args.p12pass and not args.p12file:
+        raise SystemExit("--p12pass requires --p12file")
+    if args.certfile and args.p12file:
+        raise SystemExit("Use either PEM (--certfile/--keyfile) OR PKCS#12 (--p12file), not both")
+    if args.mission_url and not args.mission:
+        raise SystemExit("--mission-url requires --mission")
+    if args.mission:
+        if not args.mission.strip():
+            raise SystemExit("--mission must not be empty")
+        if not args.mission_url and args.host:
+            args.mission_url = f"https://{args.host}:8443"
+        if not args.mission_url:
+            raise SystemExit("--mission requires --mission-url (for multicast)")
+        url = urlsplit(args.mission_url)
+        if (url.scheme != "https" or not url.hostname or url.username or url.password
+                or url.path not in ("", "/") or url.query or url.fragment):
+            raise SystemExit("--mission-url must be an HTTPS origin, e.g. https://tak.example.com:8443")
+        if not (args.certfile or args.p12file):
+            raise SystemExit("--mission requires --certfile or --p12file for HTTPS client authentication")
+
 
 def build_sender_from_args(args: argparse.Namespace) -> SenderBase:
     if args.mode == "udp-mcast":
@@ -1225,17 +1279,15 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--p12pass", help="Password for --p12file (optional)")
     p.add_argument("--time_offset", type=int, default=0, help="Time offset in seconds applied to current time (negative delays Santa)")
 
+    p.add_argument("--mission", help="Existing TAK mission name for completed delivery history")
+    p.add_argument("--mission-url", help="TAK HTTPS API origin (defaults to https://HOST:8443)")
+
     args = p.parse_args()
     args.verbose = (not args.quiet)
-    # --- TLS client auth validation ---
-    if args.keyfile and not args.certfile:
-        raise SystemExit("--keyfile requires --certfile")
-
-    if args.p12pass and not args.p12file:
-        raise SystemExit("--p12pass requires --p12file")
-
-    if args.certfile and args.p12file:
-        raise SystemExit("Use either --certfile/--keyfile OR --p12file, not both")
+    if args.mode:
+        validate_config(args)
+    elif args.mission or args.mission_url:
+        p.error("--mission and --mission-url require --mode, or configure mission history interactively")
 
     return args
 
@@ -1249,25 +1301,26 @@ def main():
     if args.verbose:
         print(f"Running every {args.interval:.1f}s via mode={args.mode}. Ctrl+C to stop.")
 
-    with sender:
+    with ExitStack() as stack:
+        mission = open_mission_publisher(args, stack)
+        stack.enter_context(sender)
+        state = {}
         try:
-            # run once or loop
             if args.once:
-                run_once(sender, args=args)
+                if not run_once(sender, args, mission, state):
+                    raise SystemExit(1)
                 return
-
             while True:
-                run_once(sender, args=args)
+                run_once(sender, args, mission, state)
                 time.sleep(args.interval)
-                
         except KeyboardInterrupt:
-            # Delete the RB object on exit
             try:
-                sender.send(build_delete_cot(RB_UUID))
+                clear_next_destination(sender)
             except Exception:
                 pass
             if args.verbose:
                 print("\nStopped.")
+
 
 if __name__ == "__main__":
     main()
