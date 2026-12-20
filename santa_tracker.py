@@ -1423,12 +1423,8 @@ def build_santa_cot(lat, lon, hae_m, next_display, uid, stale_minutes=5, bearing
 
     detail = ET.SubElement(event, "detail")
 
-    ET.SubElement(detail, "__group", {
-        "role": "Santa Claus",
-        "name": "Red",
-        "abbr": "S",
-    })
-
+    # Santa is not a team contact. A __group name would tint/hide the
+    # custom full-color sprite on some clients (e.g. CloudTAK).
     ET.SubElement(detail, "contact", {"callsign": "SANTA"})
 
     icon = santa_icon_for_bearing(bearing)

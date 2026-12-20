@@ -475,6 +475,8 @@ class LiveTests(unittest.TestCase):
             events = self.run_tick(minutes)
             self.assertEqual(events[0].find("detail/usericon").get("iconsetpath"),
                              "base64://" + tracker.tak_icon_b64(tracker.SANTA_ICON_E))
+            self.assertIsNone(events[0].find("detail/color"))
+            self.assertIsNone(events[0].find("detail/__group"))
             self.assertFalse(events[1].find("detail/usericon").get("iconsetpath").startswith("base64://"))
             self.assertIsNone(events[2].find("detail/usericon"))
 

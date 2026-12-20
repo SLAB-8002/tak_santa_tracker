@@ -35,6 +35,8 @@ to the bearing from Santa to the next destination; the south-facing
 sprite is used when no bearing is available, including before takeoff.
 Icons are transmitted in the CoT `usericon` detail using a URL-safe
 `base64://` path. No image files or installed icon set are needed.
+Santa's CoT does not declare a team (`__group`) or an explicit tint
+(`color`), so clients can render the sprite in its original colors.
 
 ### Optional mission history
 
