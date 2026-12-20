@@ -44,8 +44,13 @@ At departure the same live UID switches back to the directional sleigh.
 By default icons are transmitted in the CoT `usericon` detail using a
 URL-safe `base64://` path. No image files or installed icon set are
 needed in this mode.
-Santa's CoT does not declare a team (`__group`) or an explicit tint
-(`color`), so clients can render the sprite in its original colors.
+Santa's live CoT declares `<__group role="Santa Claus" name="Red"/>`
+so clients without custom icon support can use the Red team marker.
+No explicit `color` tint is sent. Some clients may nevertheless use
+the team color or symbol instead of the custom sprite; append
+`--no-santa-team` to omit the team detail and restore the previous
+untinted behavior. The destination pin and mission deliveries do not
+carry Santa's team metadata.
 
 ### Icon compatibility modes
 
@@ -127,7 +132,9 @@ will not be rewritten. Clear stale live markers locally if necessary.
 
 There is no guaranteed client-side fallback between these two elements.
 A client or TAK Server may choose one, ignore one, or reject the detail
-entirely. This mode is opt-in; the other three modes are unchanged.
+entirely. CloudTAK was observed rejecting hybrid events in both orders
+with `must be object (/event/detail/usericon)`. Use iconset mode for
+CloudTAK compatibility. Hybrid mode remains experimental and opt-in.
 If it does not work, return to `--icon-mode iconset` or `--icon-mode base64`
 using a fresh mission for testing.
 
@@ -314,6 +321,7 @@ You will be asked to choose:
 - Playback time offset
 - Icon mode (Base64, installed iconset, standard TAK symbols, or experimental hybrid)
 - Hybrid icon order (only when hybrid is selected)
+- Assign Santa to the Red team (enabled by default)
 - Optional mission name, downloadable iconset attachment, group for creation, HTTPS API origin and client certificate
 
 This is useful for quick testing or one-off runs.
@@ -324,7 +332,7 @@ This is useful for quick testing or one-off runs.
 
 #### Full usage
 ```bash
-usage: santa_tracker.py [-h] [--interval INTERVAL] [--once] [--quiet] [--icon-mode {base64,iconset,standard,hybrid}] [--hybrid-order {iconset-first,base64-first}] [--export-iconset ZIP] [--mode {udp-mcast,tcp,tls}] [--bind BIND] [--mcast MCAST] [--iface IFACE] [--port PORT] [--host HOST] [--cafile CAFILE] [--certfile CERTFILE] [--keyfile KEYFILE]
+usage: santa_tracker.py [-h] [--interval INTERVAL] [--once] [--quiet] [--icon-mode {base64,iconset,standard,hybrid}] [--hybrid-order {iconset-first,base64-first}] [--no-santa-team] [--export-iconset ZIP] [--mode {udp-mcast,tcp,tls}] [--bind BIND] [--mcast MCAST] [--iface IFACE] [--port PORT] [--host HOST] [--cafile CAFILE] [--certfile CERTFILE] [--keyfile KEYFILE]
                         [--insecure] [--p12file P12FILE] [--p12pass P12PASS] [--time_offset TIME_OFFSET] [--mission MISSION] [--mission-url MISSION_URL] [--mission-group MISSION_GROUP] [--no-mission-iconset]
 
 Google Santa Tracker -> CoT broadcaster (UDP/TCP/TLS)
@@ -340,6 +348,8 @@ options:
   --hybrid-order {iconset-first,base64-first}
                         Order of the two usericon elements in hybrid mode only
                         (default: iconset-first)
+  --no-santa-team       Omit Santa's Red team metadata if it overrides or
+                        tints custom sprites
   --export-iconset ZIP  Export the Santa Tracker iconset ZIP and exit without
                         broadcasting
   --mode {udp-mcast,tcp,tls}

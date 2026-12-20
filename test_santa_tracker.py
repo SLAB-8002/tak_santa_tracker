@@ -128,7 +128,21 @@ class IconTests(unittest.TestCase):
                     self.assertEqual(paths, expected if order == "iconset-first" else expected[::-1])
                     self.assertEqual(event.get("uid"), tracker.SANTA_UUID)
                     self.assertIsNone(event.find("detail/color"))
-                    self.assertIsNone(event.find("detail/__group"))
+                    self.assertEqual(event.find("detail/__group").attrib, {"role": "Santa Claus", "name": "Red"})
+
+    def test_red_team_fallback_and_optional_opt_out_all_modes(self):
+        for mode in tracker.ICON_MODES:
+            for delivering in (False, True):
+                for no_team in (False, True):
+                    event = ET.fromstring(tracker.build_santa_cot(
+                        0, 0, 0, "Test", tracker.SANTA_UUID, delivering=delivering,
+                        icon_mode=mode, no_santa_team=no_team))
+                    group = event.find("detail/__group")
+                    if no_team:
+                        self.assertIsNone(group)
+                    else:
+                        self.assertEqual(group.attrib, {"role": "Santa Claus", "name": "Red"})
+                    self.assertIsNone(event.find("detail/color"))
 
     def test_approved_directional_santa_sprites_exact_png_bytes(self):
         expected = {
@@ -692,10 +706,20 @@ class ConfigurationTests(unittest.TestCase):
         with patch("sys.argv", base + ["--hybrid-order", "invalid"]), self.assertRaises(SystemExit):
             tracker.parse_args()
         # UDP multicast, no mission, all defaults except hybrid and order.
-        with patch("builtins.input", side_effect=["1", "", "hybrid", "base64-first", "", "", "", "", "", ""]):
+        with patch("builtins.input", side_effect=["1", "", "hybrid", "base64-first", "", "", "", "", "", "", ""]):
             args = tracker.prompt_runtime_config()
         self.assertEqual(args.icon_mode, "hybrid")
         self.assertEqual(args.hybrid_order, "base64-first")
+        self.assertFalse(args.no_santa_team)
+
+    def test_santa_team_cli_and_interactive_opt_out(self):
+        base = ["santa_tracker.py", "--mode", "tcp", "--host", "tak.example.com"]
+        with patch("sys.argv", base):
+            self.assertFalse(tracker.parse_args().no_santa_team)
+        with patch("sys.argv", base + ["--no-santa-team"]):
+            self.assertTrue(tracker.parse_args().no_santa_team)
+        with patch("builtins.input", side_effect=["1", "", "iconset", "n", "", "", "", "", "", ""]):
+            self.assertTrue(tracker.prompt_runtime_config().no_santa_team)
 
     def test_export_iconset_exits_without_connecting(self):
         with patch("sys.argv", ["santa_tracker.py", "--export-iconset", "test.zip"]), \
@@ -738,9 +762,9 @@ class ConfigurationTests(unittest.TestCase):
 
 class LiveTests(unittest.TestCase):
     def run_tick(self, minutes, mission=None, offset=0, state=None, icon_mode="base64",
-                 hybrid_order=tracker.DEFAULT_HYBRID_ORDER):
+                 hybrid_order=tracker.DEFAULT_HYBRID_ORDER, no_santa_team=False):
         args = argparse.Namespace(time_offset=offset, verbose=False, interval=10, icon_mode=icon_mode,
-                                  hybrid_order=hybrid_order)
+                                  hybrid_order=hybrid_order, no_santa_team=no_santa_team)
         now = TAKEOFF + minutes * MINUTE
         info = {"now": now - offset * 1000, "takeoff": TAKEOFF, "duration": 7 * MINUTE}
         position = tracker.santa_pos_from_route({"destinations": ROUTE}, now, TAKEOFF)
@@ -818,9 +842,21 @@ class LiveTests(unittest.TestCase):
             self.assertEqual(events[0].find("detail/usericon").get("iconsetpath"),
                              "base64://" + tracker.tak_icon_b64(tracker.SANTA_ICON_E))
             self.assertIsNone(events[0].find("detail/color"))
-            self.assertIsNone(events[0].find("detail/__group"))
+            self.assertEqual(events[0].find("detail/__group").attrib, {"role": "Santa Claus", "name": "Red"})
             self.assertFalse(events[1].find("detail/usericon").get("iconsetpath").startswith("base64://"))
             self.assertIsNone(events[2].find("detail/usericon"))
+
+    def test_live_team_is_only_on_santa_and_opt_out_preserves_icons(self):
+        for minutes in (-1, 2.5, 3.5, 7):
+            for no_team in (False, True):
+                mission = Mock()
+                events = self.run_tick(minutes, mission, icon_mode="iconset", no_santa_team=no_team)
+                self.assertEqual(events[0].find("detail/__group") is None, no_team)
+                self.assertIsNotNone(events[0].find("detail/usericon"))
+                for event in events[1:]:
+                    self.assertIsNone(event.find("detail/__group"))
+                for visit in mission.sync.call_args.args[0]:
+                    self.assertIsNone(ET.fromstring(tracker.build_delivery_cot(visit, "iconset")).find("detail/__group"))
 
     def test_live_delivery_holds_yellow_pin_and_only_publishes_present_on_departure(self):
         mission = Mock()

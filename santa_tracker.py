@@ -1759,7 +1759,8 @@ def open_mission_publisher(args, stack):
 # ---------------------------------------------------------------------------
 
 def build_santa_cot(lat, lon, hae_m, next_display, uid, stale_minutes=5, bearing=None,
-                    delivering=False, icon_mode="base64", hybrid_order=DEFAULT_HYBRID_ORDER):
+                    delivering=False, icon_mode="base64", hybrid_order=DEFAULT_HYBRID_ORDER,
+                    no_santa_team=False):
     now = datetime.now(timezone.utc)
     time_str = iso_z(now)
     stale = iso_z(now + timedelta(minutes=stale_minutes))
@@ -1784,9 +1785,11 @@ def build_santa_cot(lat, lon, hae_m, next_display, uid, stale_minutes=5, bearing
 
     detail = ET.SubElement(event, "detail")
 
-    # Santa is not a team contact. A __group name would tint/hide the
-    # custom full-color sprite on some clients (e.g. CloudTAK).
     ET.SubElement(detail, "contact", {"callsign": "SANTA"})
+    # Restore the original Red team and Santa Claus role for clients that
+    # cannot render the selected custom icon. Do not add an explicit tint.
+    if not no_santa_team:
+        ET.SubElement(detail, "__group", {"role": "Santa Claus", "name": "Red"})
 
     filename = "santa-delivering.png" if delivering else f"santa-{santa_direction_for_bearing(bearing)}.png"
     for icon_path in custom_icon_paths(filename, icon_mode, hybrid_order):
@@ -1998,7 +2001,7 @@ def run_once(sender: SenderBase, args, mission=None, state=None):
             bearing = next_bearing
     sender.send(build_santa_cot(lat, lon, hae_m, next_display, uid=SANTA_UUID,
                                 bearing=bearing, delivering=delivering, icon_mode=args.icon_mode,
-                                hybrid_order=args.hybrid_order))
+                                hybrid_order=args.hybrid_order, no_santa_team=args.no_santa_team))
     if args.verbose:
         print(f"[Santa] {lat:.6f},{lon:.6f} {'delivering' if delivering else 'next'}={next_display}")
 
@@ -2035,7 +2038,7 @@ def run_once(sender: SenderBase, args, mission=None, state=None):
 
 
 def prompt_runtime_config(default_icon_mode="base64", no_mission_iconset=False,
-                          default_hybrid_order=DEFAULT_HYBRID_ORDER) -> argparse.Namespace:
+                          default_hybrid_order=DEFAULT_HYBRID_ORDER, no_santa_team=False) -> argparse.Namespace:
     print("No --mode specified. Configure output:\n")
     print("1) UDP Multicast")
     print("2) TCP (unencrypted)")
@@ -2053,6 +2056,11 @@ def prompt_runtime_config(default_icon_mode="base64", no_mission_iconset=False,
     ns.hybrid_order = default_hybrid_order
     if ns.icon_mode == "hybrid":
         ns.hybrid_order = input(f"Hybrid icon order (iconset-first/base64-first) [{default_hybrid_order}]: ").strip().lower() or default_hybrid_order
+    default_team = "n" if no_santa_team else "y"
+    team = input(f"Assign Santa to Red team? [y/n, default {default_team}]: ").strip().lower() or default_team
+    if team not in ("y", "yes", "n", "no"):
+        raise SystemExit("Select yes or no for Santa's Red team")
+    ns.no_santa_team = team in ("n", "no")
     ns.time_offset = int(input("Playback time offset seconds [0]: ").strip() or "0")
     ns.mission = None
     ns.mission_url = None
@@ -2240,6 +2248,8 @@ def parse_args() -> argparse.Namespace:
                    help="Icon rendering: embedded Base64 (default), installed iconset, stock TAK symbols, or experimental hybrid")
     p.add_argument("--hybrid-order", choices=HYBRID_ORDERS, default=DEFAULT_HYBRID_ORDER,
                    help="Order of the two usericon elements in hybrid mode only (default: iconset-first)")
+    p.add_argument("--no-santa-team", action="store_true",
+                   help="Omit Santa's Red team metadata if it overrides or tints custom sprites")
     p.add_argument("--export-iconset", metavar="ZIP", type=Path,
                    help="Export the Santa Tracker iconset ZIP and exit without broadcasting")
 
@@ -2286,7 +2296,8 @@ def main():
         print(f"Exported Santa Tracker iconset: {args.export_iconset}")
         return
     if not args.mode:
-        args = prompt_runtime_config(args.icon_mode, args.no_mission_iconset, args.hybrid_order)
+        args = prompt_runtime_config(args.icon_mode, args.no_mission_iconset, args.hybrid_order,
+                                     args.no_santa_team)
 
     sender = build_sender_from_args(args)
 
