@@ -33,8 +33,9 @@ the final destination, and on Ctrl+C, the next marker and arrow are
 force-deleted. Santa's live remarks show the next destination or flight
 status but no present counts.
 
-While flying, Santa uses the original four embedded 64x64 PNG sprites from the prior
-simulation script. The icon faces north, east, south or west according
+While flying, Santa uses four coordinated embedded 64x64 transparent PNG
+pixel-art sleigh sprites designed to match the chimney sprite. The icon
+faces north, east, south or west according
 to the bearing from Santa to the next destination; the south-facing
 sprite is used when no bearing is available, including before takeoff.
 During a delivery, the live `SANTA` icon becomes the embedded 48x48

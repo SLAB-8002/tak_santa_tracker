@@ -73,17 +73,18 @@ def legacy_arrival(visit, uid=None):
 
 
 class IconTests(unittest.TestCase):
-    def test_original_santa_sprites_exact_png_bytes(self):
+    def test_approved_directional_santa_sprites_exact_png_bytes(self):
         expected = {
-            "N": "9fef4eb862745e03646441651f26b062beed824b75404cd6a83e3e8f147a07f7",
-            "S": "f99227e9608a1468dab47a7d67c5d09ab8127d62be79790791fb9ddcfee0162c",
-            "E": "2f55c7ae5e1ed2f950600d2a27fa08c7f119199b983b132ce1b6f6085de3e209",
-            "W": "bcf988315f7a69f2658f84c6f331ef5aac754ef16ac72169bf2e5a285e111069",
+            "N": "77dea7a4a34011a484b467b7635aa8884483d3b5e81a4840b8ca75ac7dc6e29a",
+            "S": "808839e0225009c5a7397fe207c452f7549bd14fa065032fb47f4e80adc5c169",
+            "E": "bf18fce61e24121953d9e1d270b212a29cb5713d6a016acd7707f25bd7e40bf4",
+            "W": "22a0aabfedbe5db460dcb2907d8ea14e6f6433d6ebf4726e88c684a8eb5f23f8",
         }
         for direction, digest in expected.items():
             png = decode_icon("base64://" + tracker.tak_icon_b64(getattr(tracker, "SANTA_ICON_" + direction)))
             self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
             self.assertEqual(struct.unpack("!2I", png[16:24]), (64, 64))
+            self.assertEqual(png[25], 6)
             self.assertEqual(hashlib.sha256(png).hexdigest(), digest)
 
     def test_bearing_bins_and_default(self):
