@@ -32,7 +32,7 @@ ROUTE = [
 
 
 def visits(minutes, route=ROUTE, takeoff=TAKEOFF):
-    return list(tracker.completed_deliveries(route, takeoff + minutes * MINUTE, takeoff))
+    return list(tracker.visited_deliveries(route, takeoff + minutes * MINUTE, takeoff))
 
 
 def response(xml=b"<events/>", status=200, json_data=None):
@@ -51,9 +51,17 @@ def read_package(payload):
 
 
 class DeliveryTests(unittest.TestCase):
-    def test_only_completed_stops_and_cumulative_deltas(self):
-        self.assertEqual(visits(2.9), [])
+    def test_arrived_stops_and_completed_cumulative_deltas(self):
+        self.assertEqual(visits(1.99), [])
+        self.assertEqual(len(visits(2)), 1)
+        active = visits(2.9)[0]
+        self.assertFalse(active["complete"])
+        self.assertIsNone(active["delivered"])
+        self.assertIsNone(active["cumulative"])
+        self.assertEqual(active["uid"], visits(3)[0]["uid"])
+        self.assertTrue(visits(3)[0]["complete"])
         self.assertEqual([v["delivered"] for v in visits(3)], [100])
+        self.assertEqual([v["complete"] for v in visits(4)], [True, False])
         self.assertEqual([v["delivered"] for v in visits(5)], [100, 350])
         self.assertEqual([v["cumulative"] for v in visits(8)], [100, 450])
         self.assertEqual(visits(-0.1), [])
@@ -71,8 +79,30 @@ class DeliveryTests(unittest.TestCase):
     def test_invalid_cumulative_not_guessed(self):
         broken = [dict(x) for x in ROUTE]
         broken[2]["presentsDelivered"] = 90
+        self.assertIsNone(visits(4, broken)[1]["delivered"])
         with self.assertRaises(ValueError):
             visits(5, broken)
+
+    def test_arrival_and_completion_marker_same_uid_with_new_status_and_time(self):
+        active = visits(2)[0]
+        complete = visits(3)[0]
+        arrival, departure = [ET.fromstring(tracker.build_delivery_cot(v)) for v in (active, complete)]
+        self.assertEqual(arrival.get("uid"), departure.get("uid"))
+        self.assertEqual(arrival.get("start"), departure.get("start"))
+        self.assertEqual(arrival.get("time"), arrival.get("start"))
+        self.assertLess(arrival.get("time"), departure.get("time"))
+        self.assertEqual(arrival.find("detail/color").get("argb"), "-256")
+        self.assertEqual(departure.find("detail/color").get("argb"), "-16711936")
+        self.assertIn("Status: Delivering Toys", arrival.findtext("detail/remarks"))
+        self.assertNotIn("Presents delivered", arrival.findtext("detail/remarks"))
+        self.assertNotIn("Departure", arrival.findtext("detail/remarks"))
+        self.assertIn("Status: Delivery Complete", departure.findtext("detail/remarks"))
+        self.assertIn("Presents delivered here: 100", departure.findtext("detail/remarks"))
+
+    def test_zero_dwell_stop_is_immediately_complete(self):
+        route = [dict(x) for x in ROUTE]
+        route[1]["departure"] = route[1]["arrival"]
+        self.assertTrue(visits(2, route)[0]["complete"])
 
     def test_marker_package_xml(self):
         completed = visits(5)
@@ -120,6 +150,84 @@ class MissionPublisherTests(unittest.TestCase):
         self.assertEqual(len(self.publisher.confirmed), 2)
         self.publisher.sync(self.completed)
         self.session.put.assert_called_once()
+
+    def test_arrival_then_departure_updates_same_marker_after_readback(self):
+        active = visits(2)
+        finished = visits(3)
+        with patch.object(tracker.time, "monotonic", return_value=100):
+            self.publisher.sync(active)
+        first = read_package(self.session.put.call_args.kwargs["data"])[0]
+        root = ET.Element("events")
+        root.append(first)
+        self.session.get.return_value = response(ET.tostring(root))
+        with patch.object(tracker.time, "monotonic", return_value=105):
+            self.publisher.sync(active)
+        self.session.put.assert_called_once()
+        self.assertEqual(self.publisher.confirmed[active[0]["uid"]], 1)
+        # The completed phase must be eligible immediately, even if arrival
+        # was uploaded less than 30 seconds ago.
+        with patch.object(tracker.time, "monotonic", return_value=110):
+            self.publisher.sync(finished)
+        second = read_package(self.session.put.call_args.kwargs["data"])[0]
+        self.assertEqual(first.get("uid"), second.get("uid"))
+        self.assertIn("Status: Delivery Complete", second.findtext("detail/remarks"))
+        self.assertEqual(self.session.put.call_count, 2)
+        root.remove(first)
+        root.append(second)
+        self.session.get.return_value = response(ET.tostring(root))
+        self.publisher.sync(finished)
+        self.publisher.sync(finished)
+        self.assertEqual(self.publisher.confirmed[active[0]["uid"]], 2)
+        self.assertEqual(self.session.put.call_count, 2)
+
+    def test_restart_with_arrival_marker_still_updates_completion(self):
+        root = ET.Element("events")
+        root.append(ET.fromstring(tracker.build_delivery_cot(visits(2)[0])))
+        self.session.get.return_value = response(ET.tostring(root))
+        self.publisher.sync(visits(3))
+        self.session.put.assert_called_once()
+        self.assertIn("Status: Delivery Complete",
+                      read_package(self.session.put.call_args.kwargs["data"])[0].findtext("detail/remarks"))
+
+    def test_legacy_completed_marker_not_reuploaded_or_downgraded(self):
+        root = ET.Element("events")
+        event = ET.fromstring(tracker.build_delivery_cot(visits(3)[0]))
+        remarks = event.find("detail/remarks")
+        remarks.text = remarks.text.replace("Status: Delivery Complete\n", "")
+        root.append(event)
+        self.session.get.return_value = response(ET.tostring(root))
+        self.publisher.sync(visits(2))
+        self.publisher.sync(visits(3))
+        self.session.put.assert_not_called()
+
+    def test_failed_arrival_does_not_delay_final_count(self):
+        self.session.put.side_effect = requests.Timeout()
+        with patch.object(tracker.time, "monotonic", return_value=100):
+            with self.assertRaises(requests.Timeout):
+                self.publisher.sync(visits(2))
+        self.session.put.side_effect = None
+        with patch.object(tracker.time, "monotonic", return_value=105):
+            self.publisher.sync(visits(3))
+        self.assertEqual(self.session.put.call_count, 2)
+        self.assertIn("Status: Delivery Complete",
+                      read_package(self.session.put.call_args.kwargs["data"])[0].findtext("detail/remarks"))
+
+    def test_departure_retries_if_readback_still_shows_arrival(self):
+        root = ET.Element("events")
+        root.append(ET.fromstring(tracker.build_delivery_cot(visits(2)[0])))
+        self.session.get.return_value = response(ET.tostring(root))
+        finished = visits(3)
+        with patch.object(tracker.time, "monotonic", return_value=100):
+            self.publisher.sync(finished)
+        with patch.object(tracker.time, "monotonic", return_value=105):
+            self.publisher.sync(finished)
+        self.session.put.assert_called_once()
+        with patch.object(tracker.time, "monotonic", return_value=131):
+            self.publisher.sync(finished)
+        self.assertEqual(self.session.put.call_count, 2)
+        self.assertEqual(self.publisher.confirmed[finished[0]["uid"]], 1)
+        self.assertIn("Status: Delivery Complete",
+                      read_package(self.session.put.call_args.kwargs["data"])[0].findtext("detail/remarks"))
 
     def test_ambiguous_write_retried_with_same_uids_after_delay(self):
         self.session.put.side_effect = requests.Timeout()
@@ -317,6 +425,22 @@ class LiveTests(unittest.TestCase):
                 mission.sync.assert_called_once_with([])
             else:
                 self.assertEqual(len(mission.sync.call_args.args[0]), 2)
+
+    def test_arrival_switches_live_destination_and_publishes_active_mission_visit(self):
+        mission = Mock()
+        approaching = self.run_tick(1.9, mission)
+        arrived = self.run_tick(2, mission)
+        self.assertEqual(len(arrived), 3)
+        self.assertEqual(arrived[1].get("uid"), approaching[1].get("uid"))
+        self.assertNotEqual(arrived[1].find("point").get("lat"), approaching[1].find("point").get("lat"))
+        self.assertEqual(mission.sync.call_args_list[0].args[0], [])
+        active = mission.sync.call_args_list[1].args[0][0]
+        self.assertFalse(active["complete"])
+        self.assertNotIn(active["uid"], [event.get("uid") for event in arrived])
+        self.run_tick(3, mission)
+        finished = mission.sync.call_args.args[0][0]
+        self.assertEqual(active["uid"], finished["uid"])
+        self.assertTrue(finished["complete"])
 
     def test_error_does_not_leak_history_and_offset_matches(self):
         mission = Mock()

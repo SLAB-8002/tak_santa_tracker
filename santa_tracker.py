@@ -662,8 +662,8 @@ def _shifted_arr_dep_ms(d: dict, shift_ms: int) -> tuple[int, int]:
     dep = int(d.get("departure", arr) or arr)
     return arr + shift_ms, dep + shift_ms
 
-def completed_deliveries(destinations, now_ms, takeoff_ms):
-    """Yield completed route stops with per-stop and cumulative present counts.
+def visited_deliveries(destinations, now_ms, takeoff_ms):
+    """Yield arrived route stops; include final counts only after departure.
 
     The route provides cumulative values, not individual city totals.
     Launch and landing are delivery-free routing endpoints. The arrival and
@@ -676,28 +676,33 @@ def completed_deliveries(destinations, now_ms, takeoff_ms):
     previous = 0
     for i, dest in enumerate(dests):
         arrival, departure = _shifted_arr_dep_ms(dest, shift)
-        if departure > now_ms:
+        if arrival > now_ms:
             break
         if not dest.get("arrival") or departure < arrival:
             raise ValueError("Invalid route arrival/departure for stop %s" % i)
         raw_id = str(dest.get("id") or "")
         if raw_id.lower() == "landing":
             continue
-        # Never invent a count if upstream data is incomplete or inconsistent.
-        try:
-            cumulative = int(dest.get("presentsDelivered", 0) if raw_id.lower() in ("takeoff", "launch")
-                             else dest["presentsDelivered"])
-        except (KeyError, ValueError, TypeError) as e:
-            raise ValueError("Missing or invalid cumulative presents for stop %s" % i) from e
-        if cumulative < previous:
-            raise ValueError("Cumulative presents decreased at stop %s" % i)
-        delivered = cumulative - previous
-        previous = cumulative
+        complete = departure <= now_ms
+        delivered = cumulative = None
+        if complete:
+            # Never invent a count if upstream data is incomplete or inconsistent.
+            try:
+                cumulative = int(dest.get("presentsDelivered", 0) if raw_id.lower() in ("takeoff", "launch")
+                                 else dest["presentsDelivered"])
+            except (KeyError, ValueError, TypeError) as e:
+                raise ValueError("Missing or invalid cumulative presents for stop %s" % i) from e
+            if cumulative < previous:
+                raise ValueError("Cumulative presents decreased at stop %s" % i)
+            delivered = cumulative - previous
+            previous = cumulative
         if raw_id.lower() in ("takeoff", "launch"):
+            if not complete:
+                break
             continue
         coords = dest_coords_from_obj(dest)
         if not coords or not (-90 <= coords[0] <= 90 and -180 <= coords[1] <= 180):
-            raise ValueError("Missing or invalid coordinates for completed stop %s" % i)
+            raise ValueError("Missing or invalid coordinates for visited stop %s" % i)
         # Arrival offset relative to takeoff remains stable across historic-route
         # shifts; raw ID and time distinguish repeat visits to a city.
         key = f"tak-santa-tracker:{takeoff_ms}:{arrival - takeoff_ms}:{raw_id}"
@@ -708,19 +713,22 @@ def completed_deliveries(destinations, now_ms, takeoff_ms):
             "region": dest.get("region") or "",
             "lat": coords[0], "lon": coords[1],
             "arrival": arrival, "departure": departure,
-            "delivered": delivered, "cumulative": cumulative,
+            "complete": complete, "delivered": delivered, "cumulative": cumulative,
         }
+        if not complete:
+            break
 
 
 def build_delivery_cot(visit):
     """Build a durable, mission-only delivery marker, not a live GOTO."""
     arrival = datetime.fromtimestamp(visit["arrival"] / 1000, timezone.utc)
     departure = datetime.fromtimestamp(visit["departure"] / 1000, timezone.utc)
+    complete = visit["complete"]
     # Keep the mission marker drawable well beyond the current flight.
     stale = max(departure, datetime.now(timezone.utc)) + timedelta(days=365)
     event = ET.Element("event", {
         "version": "2.0", "uid": visit["uid"], "type": "a-u-G",
-        "time": iso_z(departure), "start": iso_z(arrival), "stale": iso_z(stale),
+        "time": iso_z(departure if complete else arrival), "start": iso_z(arrival), "stale": iso_z(stale),
         "how": "m-g",
     })
     ET.SubElement(event, "point", {
@@ -730,21 +738,26 @@ def build_delivery_cot(visit):
     detail = ET.SubElement(event, "detail")
     name = ", ".join(filter(None, [visit["name"], visit["region"]]))
     ET.SubElement(detail, "contact", {"callsign": name})
-    ET.SubElement(detail, "color", {"argb": "-16711936"})
+    ET.SubElement(detail, "color", {"argb": "-16711936" if complete else "-256"})
     ET.SubElement(detail, "usericon", {
         "iconsetpath": "ad78aafb-83a6-4c07-b2b9-a897a8b6a38f/Markers/wht-circle.png"
     })
-    ET.SubElement(detail, "remarks").text = (
-        f"Presents delivered here: {visit['delivered']:,}\n"
-        f"Total presents delivered: {visit['cumulative']:,}\n"
-        f"Arrival (UTC): {iso_z(arrival)}\n"
-        f"Departure (UTC): {iso_z(departure)}"
-    )
+    if complete:
+        remarks = (
+            "Status: Delivery Complete\n"
+            f"Presents delivered here: {visit['delivered']:,}\n"
+            f"Total presents delivered: {visit['cumulative']:,}\n"
+            f"Arrival (UTC): {iso_z(arrival)}\n"
+            f"Departure (UTC): {iso_z(departure)}"
+        )
+    else:
+        remarks = f"Status: Delivering Toys\nArrival (UTC): {iso_z(arrival)}"
+    ET.SubElement(detail, "remarks").text = remarks
     return ET.tostring(event, encoding="utf-8", xml_declaration=True)
 
 
 def build_delivery_package(visits):
-    """TAK mission package ZIP containing one .cot per completed stop."""
+    """TAK mission package ZIP containing one .cot per new or updated stop."""
     manifest = ET.Element("MissionPackageManifest", {"version": "2"})
     config = ET.SubElement(manifest, "Configuration")
     ET.SubElement(config, "Parameter", {"name": "name", "value": "Santa deliveries"})
@@ -764,8 +777,9 @@ def build_delivery_package(visits):
 class MissionPublisher:
     """Create if absent, then write only to the selected TAK Server mission.
 
-    The server is the durable history. Confirm UIDs by reading mission CoT;
-    stable UIDs and delayed retries handle restarts and ambiguous responses.
+    The server is the durable history. Confirm the delivery stage as well as
+    the UID; stable UIDs and stage-specific retries handle restarts and
+    ambiguous responses without suppressing a departure update.
     """
     def __init__(self, base_url, name, session, verbose=True, retry_seconds=30, groups=None):
         self.name = name
@@ -776,7 +790,7 @@ class MissionPublisher:
         self.groups = list(groups) if groups else ["Santa"]
         self.initialized = False
         self.token = None
-        self.confirmed = set()
+        self.confirmed = {}  # uid -> stage (1: arrived, 2: complete)
         self.attempted = {}
 
     @staticmethod
@@ -852,12 +866,36 @@ class MissionPublisher:
         root = ET.fromstring(response.content)
         if root.tag != "events":
             raise ValueError("Unexpected mission CoT response; expected <events>")
-        self.confirmed.update(e.attrib["uid"] for e in root.findall("event") if "uid" in e.attrib)
-        for uid in self.confirmed:
-            self.attempted.pop(uid, None)
+        for event in root.findall("event"):
+            uid = event.get("uid", "")
+            if not uid.startswith("SANTA-VISIT-"):
+                continue
+            lines = (event.findtext("detail/remarks") or "").splitlines()
+            if "Status: Delivering Toys" in lines:
+                stage = 1
+            elif all(any(line.startswith(prefix) for line in lines) for prefix in (
+                "Presents delivered here: ", "Total presents delivered: ", "Departure (UTC): "
+            )):
+                # Also recognize completed markers written by the earlier
+                # departure-only version, which had no Status line.
+                stage = 2
+            else:
+                continue
+            self.confirmed[uid] = max(stage, self.confirmed.get(uid, 0))
+        for uid, stage in list(self.attempted):
+            if self.confirmed.get(uid, 0) >= stage:
+                self.attempted.pop((uid, stage), None)
+
+    @staticmethod
+    def visit_key(visit):
+        return visit["uid"], 2 if visit["complete"] else 1
+
+    def is_pending(self, visit):
+        uid, stage = self.visit_key(visit)
+        return self.confirmed.get(uid, 0) < stage
 
     def sync(self, visits):
-        pending = [v for v in visits if v["uid"] not in self.confirmed]
+        pending = [v for v in visits if self.is_pending(v)]
         if not self.initialized:
             # Check/create at startup, even before takeoff or with no deliveries.
             # Obtain a prior token first so an existing read-only mission works
@@ -879,14 +917,14 @@ class MissionPublisher:
             self.confirm_cots(self.get_cot())
 
         now = time.monotonic()
-        pending = [v for v in pending if v["uid"] not in self.confirmed
-                   and now - self.attempted.get(v["uid"], float("-inf")) >= self.retry_seconds]
+        pending = [v for v in pending if self.is_pending(v)
+                   and now - self.attempted.get(self.visit_key(v), float("-inf")) >= self.retry_seconds]
         if not pending:
             return
         payload = build_delivery_package(pending)
         # Record attempt before sending: a timeout may mean the write succeeded.
         for visit in pending:
-            self.attempted[visit["uid"]] = now
+            self.attempted[self.visit_key(visit)] = now
         response = self.session.put(
             self.url + "/contents/missionpackage",
             params={"creatorUid": SANTA_UUID}, data=payload,
@@ -895,7 +933,9 @@ class MissionPublisher:
         )
         self.check_response(response)
         if self.verbose:
-            print(f"[MISSION] Submitted {len(pending)} completed delivery marker(s); awaiting readback")
+            arrived = sum(not v["complete"] for v in pending)
+            print(f"[MISSION] Submitted {arrived} arrival and {len(pending) - arrived} completed "
+                  "delivery marker(s); awaiting readback")
 
 
 def open_mission_publisher(args, stack):
@@ -1156,7 +1196,7 @@ def run_once(sender: SenderBase, args, mission=None, state=None):
     # Never use the live sender for historical data, even on API failure.
     if mission:
         try:
-            mission.sync(list(completed_deliveries(dests, now_ms, takeoff_ms)) if live else [])
+            mission.sync(list(visited_deliveries(dests, now_ms, takeoff_ms)) if live else [])
         except (requests.RequestException, ET.ParseError, ValueError, RuntimeError) as e:
             print(f"[MISSION] Delivery sync failed; will retry: {e}", file=sys.stderr)
             return False
@@ -1369,7 +1409,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--p12pass", help="Password for --p12file (optional)")
     p.add_argument("--time_offset", type=int, default=0, help="Time offset in seconds applied to current time (negative delays Santa)")
 
-    p.add_argument("--mission", help="TAK mission name for completed delivery history (created if absent)")
+    p.add_argument("--mission", help="TAK mission name for delivery history (created if absent)")
     p.add_argument("--mission-url", help="TAK HTTPS API origin (defaults to https://HOST:8443)")
     p.add_argument("--mission-group", action="append", help="Group for a new mission (repeatable; default: Santa)")
 

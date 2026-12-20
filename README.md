@@ -50,9 +50,12 @@ mission creation. The tracker uses the owner token returned by the
 server and recovers an existing subscription token using the same
 client certificate and `SANTA` UID after restart.
 
-Completed delivery stops are published exclusively to that mission, even
-when the live stream uses multicast or unencrypted TCP. Each green
-delivery marker contains:
+Visited delivery stops are published exclusively to that mission, even
+when the live stream uses multicast or unencrypted TCP. On arrival, the
+tracker creates a yellow marker with `Status: Delivering Toys` and the
+arrival time. It does not publish final counts while Santa is on the ground.
+At departure, the tracker updates the **same UID** to a green marker with
+`Status: Delivery Complete` and:
 
 - City/region and position from the route;
 - Presents delivered at that stop (this stop's cumulative total minus the
@@ -68,13 +71,17 @@ API clock, including `--time_offset`, drives both paths.
 
 The tracker reads existing mission CoTs using
 `GET /Marti/api/missions/{name}/cot`, then uploads a ZIP of only missing
-delivery CoTs using
+or not-yet-completed delivery CoTs using
 `PUT /Marti/api/missions/{name}/contents/missionpackage?creatorUid=SANTA`.
 TAK Server routes the package's CoTs into the mission. Visit UIDs are
 deterministic for a particular flight and stop, and distinct from the
 live UIDs. Restarting midway through the flight backfills missing stops
-without creating duplicate markers. The tracker checks readback on
-subsequent ticks and retries unconfirmed writes after 30 seconds.
+and resumes an in-progress visit without creating duplicate markers.
+The tracker checks the marker's delivery status as well as its UID on
+readback, so an existing arrival marker never suppresses the departure
+update. Unconfirmed writes are retried after 30 seconds, independently
+for each stage. Completed markers from the older departure-only version
+are recognized and retained, including if playback is moved backwards.
 
 If the mission API fails, the tracker logs a warning and retries without
 broadcasting historical markers over the live connection. Omitting
@@ -217,7 +224,7 @@ options:
   --p12pass P12PASS     Password for --p12file (optional)
   --time_offset TIME_OFFSET 
                         Time offset in seconds applied to current time (negative delays Santa)
-  --mission MISSION     TAK mission name for completed delivery history (created if absent)
+  --mission MISSION     TAK mission name for delivery history (created if absent)
   --mission-url MISSION_URL
                         TAK HTTPS API origin (defaults to https://HOST:8443)
   --mission-group MISSION_GROUP
@@ -297,4 +304,4 @@ On Ctrl+C, the tracker force-deletes the next destination marker and R&B arrow. 
 python3 -m unittest -v test_santa_tracker
 ```
 
-The tests use synthetic route data and mocked TAK Server responses to exercise timing, per-stop counts, mission creation, owner-token recovery, mission ZIP payloads, restart backfill, retries, and live CoT isolation. A real-server validation is still needed: choose a test mission name that does not exist, run the tracker before takeoff, verify the mission appears in the intended group, then subscribe one TAK client to the test mission and leave a second client unsubscribed. Both should receive only the current live track, next destination, and R&B, while only mission subscribers see the green delivery markers. Restart the tracker and verify the mission marker count does not increase until another stop completes.
+The tests use synthetic route data and mocked TAK Server responses to exercise arrival/departure timing, per-stop counts, mission creation, owner-token recovery, mission ZIP payloads, restart backfill, phase-specific retries, and live CoT isolation. To validate on a real server, subscribe one TAK client to a test mission and leave a second client unsubscribed. Both should receive only the current live track, next destination, and R&B. At an unvisited stop, verify that mission subscribers see a yellow arrival marker, then that the same marker turns green with the final counts on departure. Restart during a stop and verify that the arrival marker and the completed marker share a single UID, with no duplicate pin or premature final count.
