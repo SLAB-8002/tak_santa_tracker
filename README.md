@@ -1,6 +1,6 @@
 # TAK Santa Tracker (CoT Broadcaster)
 
-![Santa Tracker in ATAK](https://github.com/user-attachments/assets/badae6ef-8af0-4ffd-b0a5-5e8a2e9406f2)
+![Santa Tracker in ATAK](https://github.com/user-attachments/assets/0235ef54-a8e1-41a3-bd63-041a565fbc6b)
 
 Track Santa's flight and deliveries in TAK using Cursor-on-Target (CoT). The tracker reads the public Google Santa Tracker API and sends live updates to TAK Server over certificate-authenticated TLS (recommended), or optionally over TCP or UDP multicast. Enable a TAK Server Data Sync mission to retain completed deliveries and their present counts through the HTTPS Missions API.
 
