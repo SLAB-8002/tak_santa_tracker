@@ -58,6 +58,7 @@ timing are identical in every mode.
 | `base64` (default) | Embedded directional and chimney PNGs | Embedded present PNG | None |
 | `iconset` | References the installed Santa Tracker iconset | References the installed present PNG | Import the ZIP into each client |
 | `standard` | Native CoT symbol (no custom icon) | Stock green marker | None |
+| `hybrid` (experimental) | Both iconset and embedded paths for the same sprite | Both paths for the same present PNG | Import the ZIP on iconset-capable clients |
 
 Clients without embedded Base64 support (observed in WinTAK and CloudTAK)
 can try the installed iconset or standard mode. The same CoT is sent to
@@ -76,7 +77,7 @@ mission package stores the intact iconset ZIP as one file; it does not
 publish the individual PNGs or automatically install them on clients.
 Mission subscribers can download the ZIP from the mission's Files
 section and import it using their client's iconset workflow. This is
-enabled in all three icon modes by default; use `--no-mission-iconset`
+enabled in all icon modes by default; use `--no-mission-iconset`
 to skip publishing the attachment.
 
 - The tracker checks the mission metadata for the ZIP's SHA-256 hash
@@ -99,6 +100,36 @@ stale map item locally or let it expire before retesting. Use a fresh
 mission name when switching modes during tests: existing confirmed
 delivery markers are not rewritten just to change their appearance.
 Actual rendering of the installed iconset needs client validation.
+
+#### Experimental hybrid mode
+
+Hybrid mode sends two `usericon` elements inside the same CoT detail:
+one installed iconset path and one embedded Base64 path for the same
+image. It does not publish a second marker, change the CoT UID, or split
+the mission. The destination pushpin and R&B are unchanged.
+
+Try both orders with the usual connection options, using a different
+test mission name for each run:
+
+```bash
+# Test A: iconset first (default hybrid order)
+--icon-mode hybrid --hybrid-order iconset-first
+# Test B: Base64 first
+--icon-mode hybrid --hybrid-order base64-first
+```
+
+These are arguments to append to the tracker command, not standalone
+commands. Run one tracker at a time because the live UIDs are fixed.
+Confirm the flying Santa, chimney sprite, completed present markers,
+and a fresh Data Sync download of historical markers on each client.
+Use a new mission name for each test: previously confirmed deliveries
+will not be rewritten. Clear stale live markers locally if necessary.
+
+There is no guaranteed client-side fallback between these two elements.
+A client or TAK Server may choose one, ignore one, or reject the detail
+entirely. This mode is opt-in; the other three modes are unchanged.
+If it does not work, return to `--icon-mode iconset` or `--icon-mode base64`
+using a fresh mission for testing.
 
 To generate a fresh copy of the iconset from the embedded artwork:
 
@@ -281,7 +312,8 @@ You will be asked to choose:
 - Update interval (seconds)
 - Network details (host, port, bind IP, etc.)
 - Playback time offset
-- Icon mode (Base64, installed iconset, or standard TAK symbols)
+- Icon mode (Base64, installed iconset, standard TAK symbols, or experimental hybrid)
+- Hybrid icon order (only when hybrid is selected)
 - Optional mission name, downloadable iconset attachment, group for creation, HTTPS API origin and client certificate
 
 This is useful for quick testing or one-off runs.
@@ -292,7 +324,7 @@ This is useful for quick testing or one-off runs.
 
 #### Full usage
 ```bash
-usage: santa_tracker.py [-h] [--interval INTERVAL] [--once] [--quiet] [--icon-mode {base64,iconset,standard}] [--export-iconset ZIP] [--mode {udp-mcast,tcp,tls}] [--bind BIND] [--mcast MCAST] [--iface IFACE] [--port PORT] [--host HOST] [--cafile CAFILE] [--certfile CERTFILE] [--keyfile KEYFILE]
+usage: santa_tracker.py [-h] [--interval INTERVAL] [--once] [--quiet] [--icon-mode {base64,iconset,standard,hybrid}] [--hybrid-order {iconset-first,base64-first}] [--export-iconset ZIP] [--mode {udp-mcast,tcp,tls}] [--bind BIND] [--mcast MCAST] [--iface IFACE] [--port PORT] [--host HOST] [--cafile CAFILE] [--certfile CERTFILE] [--keyfile KEYFILE]
                         [--insecure] [--p12file P12FILE] [--p12pass P12PASS] [--time_offset TIME_OFFSET] [--mission MISSION] [--mission-url MISSION_URL] [--mission-group MISSION_GROUP] [--no-mission-iconset]
 
 Google Santa Tracker -> CoT broadcaster (UDP/TCP/TLS)
@@ -302,9 +334,12 @@ options:
   --interval INTERVAL   Update interval in seconds (default: 10)
   --once                Run one iteration and exit
   --quiet               Less console output
-  --icon-mode {base64,iconset,standard}
+  --icon-mode {base64,iconset,standard,hybrid}
                         Icon rendering: embedded Base64 (default), installed
-                        iconset, or stock TAK symbols
+                        iconset, stock TAK symbols, or experimental hybrid
+  --hybrid-order {iconset-first,base64-first}
+                        Order of the two usericon elements in hybrid mode only
+                        (default: iconset-first)
   --export-iconset ZIP  Export the Santa Tracker iconset ZIP and exit without
                         broadcasting
   --mode {udp-mcast,tcp,tls}

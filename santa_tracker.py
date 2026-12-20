@@ -45,7 +45,9 @@ ICONSET_UID = "fda050be-1a73-5029-85f3-6369641e3765"
 ICONSET_GROUP = "Santa"
 ICONSET_FILENAME = "santa-tracker-icons.zip"
 STOCK_ICON_PATH = "ad78aafb-83a6-4c07-b2b9-a897a8b6a38f/Markers/wht-circle.png"
-ICON_MODES = ("base64", "iconset", "standard")
+ICON_MODES = ("base64", "iconset", "standard", "hybrid")
+HYBRID_ORDERS = ("iconset-first", "base64-first")
+DEFAULT_HYBRID_ORDER = "iconset-first"
 
 # Approved coordinated 64x64 transparent directional Santa sleigh sprites.
 SANTA_ICON_N = (
@@ -1045,6 +1047,21 @@ def custom_icon_path(filename, icon_mode):
     raise ValueError(f"Unknown icon mode: {icon_mode}")
 
 
+def custom_icon_paths(filename, icon_mode, hybrid_order=DEFAULT_HYBRID_ORDER):
+    """Return ordered usericon paths; hybrid is an experimental dual detail.
+
+    Both paths describe the same PNG. No TAK client fallback behavior is
+    guaranteed, and a server may preserve only one of these details.
+    """
+    if icon_mode == "hybrid":
+        if hybrid_order not in HYBRID_ORDERS:
+            raise ValueError(f"Unknown hybrid icon order: {hybrid_order}")
+        modes = ("iconset", "base64") if hybrid_order == "iconset-first" else ("base64", "iconset")
+        return tuple(custom_icon_path(filename, mode) for mode in modes)
+    path = custom_icon_path(filename, icon_mode)
+    return (path,) if path else ()
+
+
 def build_iconset_archive():
     """Build the importable iconset from the exact embedded PNG bytes."""
     icons = icon_artwork()
@@ -1392,7 +1409,7 @@ def visited_deliveries(destinations, now_ms, takeoff_ms):
         }
 
 
-def build_delivery_cot(visit, icon_mode="base64"):
+def build_delivery_cot(visit, icon_mode="base64", hybrid_order=DEFAULT_HYBRID_ORDER):
     """Build a durable, mission-only delivery marker, not a live GOTO."""
     if not visit["complete"]:
         raise ValueError("Only completed deliveries belong in the mission")
@@ -1413,11 +1430,10 @@ def build_delivery_cot(visit, icon_mode="base64"):
     name = ", ".join(filter(None, [visit["name"], visit["region"]]))
     ET.SubElement(detail, "contact", {"callsign": name})
     # White preserves custom artwork; use a stock green pin in standard mode.
-    icon_path = custom_icon_path("present.png", icon_mode)
-    ET.SubElement(detail, "color", {"argb": "-1" if icon_path else "-16711936"})
-    ET.SubElement(detail, "usericon", {
-        "iconsetpath": icon_path or STOCK_ICON_PATH
-    })
+    icon_paths = custom_icon_paths("present.png", icon_mode, hybrid_order)
+    ET.SubElement(detail, "color", {"argb": "-1" if icon_paths else "-16711936"})
+    for icon_path in icon_paths or (STOCK_ICON_PATH,):
+        ET.SubElement(detail, "usericon", {"iconsetpath": icon_path})
     remarks = (
         "Status: Delivery Complete\n"
         f"Presents delivered here: {visit['delivered']:,}\n"
@@ -1429,7 +1445,7 @@ def build_delivery_cot(visit, icon_mode="base64"):
     return ET.tostring(event, encoding="utf-8", xml_declaration=True)
 
 
-def build_delivery_package(visits, icon_mode="base64"):
+def build_delivery_package(visits, icon_mode="base64", hybrid_order=DEFAULT_HYBRID_ORDER):
     """TAK mission package ZIP containing one .cot per new or updated stop."""
     manifest = ET.Element("MissionPackageManifest", {"version": "2"})
     config = ET.SubElement(manifest, "Configuration")
@@ -1442,7 +1458,7 @@ def build_delivery_package(visits, icon_mode="base64"):
             filename = f"{visit['uid']}.cot"
             item = ET.SubElement(contents, "Content", {"zipEntry": filename, "ignore": "false"})
             ET.SubElement(item, "Parameter", {"name": "uid", "value": visit["uid"]})
-            package.writestr(filename, build_delivery_cot(visit, icon_mode))
+            package.writestr(filename, build_delivery_cot(visit, icon_mode, hybrid_order))
         package.writestr("MANIFEST/manifest.xml", ET.tostring(manifest, encoding="utf-8", xml_declaration=True))
     return buffer.getvalue()
 
@@ -1474,7 +1490,7 @@ class MissionPublisher:
     ambiguous responses without suppressing a departure update.
     """
     def __init__(self, base_url, name, session, verbose=True, retry_seconds=30, groups=None,
-                 icon_mode="base64", publish_iconset=True):
+                 icon_mode="base64", publish_iconset=True, hybrid_order=DEFAULT_HYBRID_ORDER):
         self.name = name
         self.url = base_url.rstrip("/") + "/Marti/api/missions/" + quote(name, safe="")
         self.session = session
@@ -1482,6 +1498,7 @@ class MissionPublisher:
         self.retry_seconds = retry_seconds
         self.groups = list(groups) if groups else ["Santa"]
         self.icon_mode = icon_mode
+        self.hybrid_order = hybrid_order
         self.iconset_zip = mission_iconset_archive() if publish_iconset else None
         self.iconset_hash = hashlib.sha256(self.iconset_zip).hexdigest() if self.iconset_zip else None
         self.iconset_confirmed = False
@@ -1706,7 +1723,7 @@ class MissionPublisher:
                    and now - self.attempted.get(self.visit_key(v), float("-inf")) >= self.retry_seconds]
         if not pending:
             return
-        payload = build_delivery_package(pending, self.icon_mode)
+        payload = build_delivery_package(pending, self.icon_mode, self.hybrid_order)
         # Record attempt before sending: a timeout may mean the write succeeded.
         for visit in pending:
             self.attempted[self.visit_key(visit)] = now
@@ -1735,14 +1752,14 @@ def open_mission_publisher(args, stack):
         session.cert = (args.certfile, args.keyfile) if args.keyfile else args.certfile
     return MissionPublisher(args.mission_url, args.mission, session, args.verbose,
                             groups=args.mission_group, icon_mode=args.icon_mode,
-                            publish_iconset=not args.no_mission_iconset)
+                            publish_iconset=not args.no_mission_iconset, hybrid_order=args.hybrid_order)
 
 # ---------------------------------------------------------------------------
 # CoT builders (kept as your working versions)
 # ---------------------------------------------------------------------------
 
 def build_santa_cot(lat, lon, hae_m, next_display, uid, stale_minutes=5, bearing=None,
-                    delivering=False, icon_mode="base64"):
+                    delivering=False, icon_mode="base64", hybrid_order=DEFAULT_HYBRID_ORDER):
     now = datetime.now(timezone.utc)
     time_str = iso_z(now)
     stale = iso_z(now + timedelta(minutes=stale_minutes))
@@ -1772,8 +1789,7 @@ def build_santa_cot(lat, lon, hae_m, next_display, uid, stale_minutes=5, bearing
     ET.SubElement(detail, "contact", {"callsign": "SANTA"})
 
     filename = "santa-delivering.png" if delivering else f"santa-{santa_direction_for_bearing(bearing)}.png"
-    icon_path = custom_icon_path(filename, icon_mode)
-    if icon_path:
+    for icon_path in custom_icon_paths(filename, icon_mode, hybrid_order):
         ET.SubElement(detail, "usericon", {"iconsetpath": icon_path})
 
     remarks = ET.SubElement(detail, "remarks")
@@ -1981,7 +1997,8 @@ def run_once(sender: SenderBase, args, mission=None, state=None):
         if slant_range > 0.01:
             bearing = next_bearing
     sender.send(build_santa_cot(lat, lon, hae_m, next_display, uid=SANTA_UUID,
-                                bearing=bearing, delivering=delivering, icon_mode=args.icon_mode))
+                                bearing=bearing, delivering=delivering, icon_mode=args.icon_mode,
+                                hybrid_order=args.hybrid_order))
     if args.verbose:
         print(f"[Santa] {lat:.6f},{lon:.6f} {'delivering' if delivering else 'next'}={next_display}")
 
@@ -2017,7 +2034,8 @@ def run_once(sender: SenderBase, args, mission=None, state=None):
     return True
 
 
-def prompt_runtime_config(default_icon_mode="base64", no_mission_iconset=False) -> argparse.Namespace:
+def prompt_runtime_config(default_icon_mode="base64", no_mission_iconset=False,
+                          default_hybrid_order=DEFAULT_HYBRID_ORDER) -> argparse.Namespace:
     print("No --mode specified. Configure output:\n")
     print("1) UDP Multicast")
     print("2) TCP (unencrypted)")
@@ -2031,7 +2049,10 @@ def prompt_runtime_config(default_icon_mode="base64", no_mission_iconset=False) 
     ns.interval = interval
     ns.once = False
     ns.verbose = True
-    ns.icon_mode = input(f"Icon mode (base64/iconset/standard) [{default_icon_mode}]: ").strip().lower() or default_icon_mode
+    ns.icon_mode = input(f"Icon mode (base64/iconset/standard/hybrid) [{default_icon_mode}]: ").strip().lower() or default_icon_mode
+    ns.hybrid_order = default_hybrid_order
+    if ns.icon_mode == "hybrid":
+        ns.hybrid_order = input(f"Hybrid icon order (iconset-first/base64-first) [{default_hybrid_order}]: ").strip().lower() or default_hybrid_order
     ns.time_offset = int(input("Playback time offset seconds [0]: ").strip() or "0")
     ns.mission = None
     ns.mission_url = None
@@ -2141,7 +2162,9 @@ def prompt_runtime_config(default_icon_mode="base64", no_mission_iconset=False) 
 
 def validate_config(args):
     if args.icon_mode not in ICON_MODES:
-        raise SystemExit("--icon-mode must be base64, iconset, or standard")
+        raise SystemExit("--icon-mode must be base64, iconset, standard, or hybrid")
+    if args.hybrid_order not in HYBRID_ORDERS:
+        raise SystemExit("--hybrid-order must be iconset-first or base64-first")
     if not math.isfinite(args.interval) or args.interval <= 0:
         raise SystemExit("--interval must be positive")
     if args.keyfile and not args.certfile:
@@ -2214,7 +2237,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--once", action="store_true", help="Run one iteration and exit")
     p.add_argument("--quiet", action="store_true", help="Less console output")
     p.add_argument("--icon-mode", choices=ICON_MODES, default="base64",
-                   help="Icon rendering: embedded Base64 (default), installed iconset, or stock TAK symbols")
+                   help="Icon rendering: embedded Base64 (default), installed iconset, stock TAK symbols, or experimental hybrid")
+    p.add_argument("--hybrid-order", choices=HYBRID_ORDERS, default=DEFAULT_HYBRID_ORDER,
+                   help="Order of the two usericon elements in hybrid mode only (default: iconset-first)")
     p.add_argument("--export-iconset", metavar="ZIP", type=Path,
                    help="Export the Santa Tracker iconset ZIP and exit without broadcasting")
 
@@ -2261,12 +2286,14 @@ def main():
         print(f"Exported Santa Tracker iconset: {args.export_iconset}")
         return
     if not args.mode:
-        args = prompt_runtime_config(args.icon_mode, args.no_mission_iconset)
+        args = prompt_runtime_config(args.icon_mode, args.no_mission_iconset, args.hybrid_order)
 
     sender = build_sender_from_args(args)
 
     if args.verbose:
         print(f"Running every {args.interval:.1f}s via mode={args.mode}, icons={args.icon_mode}. Ctrl+C to stop.")
+        if args.icon_mode == "hybrid":
+            print(f"[ICONS] Experimental hybrid mode ({args.hybrid_order}); client fallback is not guaranteed.")
 
     with ExitStack() as stack:
         mission = open_mission_publisher(args, stack)
