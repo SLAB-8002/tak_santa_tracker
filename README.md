@@ -2,7 +2,10 @@
 
 ![Santa Tracker in ATAK](https://github.com/user-attachments/assets/badae6ef-8af0-4ffd-b0a5-5e8a2e9406f2)
 
-Track Santa's flight and deliveries in TAK using Cursor-on-Target (CoT). The tracker reads the public Google Santa Tracker API and sends live updates over UDP multicast, TCP, or TLS (including mutual TLS). Optionally, save completed deliveries and their present counts in a TAK Server Data Sync mission.
+Track Santa's flight and deliveries in TAK using Cursor-on-Target (CoT). The tracker reads the public Google Santa Tracker API and sends live updates to TAK Server over certificate-authenticated TLS (recommended), or optionally over TCP or UDP multicast. Enable a TAK Server Data Sync mission to retain completed deliveries and their present counts through the HTTPS Missions API.
+
+> [!IMPORTANT]
+> Mission history requires **TLS (HTTPS) with a valid TAK client certificate**. Use `--mode tls` with a client certificate for the recommended end-to-end configuration. The live CoT connection and the HTTPS Missions API are separate connections; the API still requires client authentication even if live CoT is sent over TCP or UDP multicast.
 
 ## Contents
 
@@ -34,15 +37,43 @@ Internet access to the Santa Tracker API is required, even when using a time off
 
 ## Quick start
 
+### TLS with a TAK Server mission (recommended)
+
+Use this configuration for encrypted live CoT and certificate-authenticated mission delivery history. Supply a valid TAK client certificate with mission creation/write permissions and membership in the intended mission group.
+
+```bash
+python santa_tracker.py --mode tls --host tak.example.com --port 8089 \
+  --cafile certs/ca.pem \
+  --p12file certs/tracker.p12 --p12pass 'CLIENT_PASSWORD' \
+  --mission "Santa Tracker 2026" --mission-group Santa \
+  --mission-url https://tak.example.com:8443 \
+  --icon-mode iconset --interval 10
+```
+
+- **Live CoT:** normally port 8089, using TLS with the tracker client identity.
+- **Mission history:** normally port 8443, using HTTPS with mutual TLS (mTLS). The Mission API URL defaults to `https://HOST:8443` if omitted.
+- **Certificates:** use `--p12file` (PKCS#12) or `--certfile` and `--keyfile` (PEM). `--cafile` is the server trust bundle, not the tracker identity; omit it only when using the default trust store. See [Certificates and TLS](#certificates-and-tls).
+- **Icons:** `iconset` is useful for mixed ATAK, WinTAK and CloudTAK deployments, with the CloudTAK Santa limitation described in the [compatibility table](#sprite-compatibility-by-client). For ATAK and TAKX, `base64` may be preferable. The iconset ZIP is also made available as a mission attachment for subscribers to import.
+
+Replace the example host, ports, group and certificate paths with your own settings. For live-only TLS tracking, omit all mission arguments. Without a mission, historical delivery markers are not published.
+
 ### Interactive setup
 
-Run without a mode to configure the output, interval, icons, playback offset, certificates, and optional mission through prompts:
+Run without a mode to configure output, interval, icons, playback offset, certificates and an optional mission through prompts. Select TLS and provide the tracker client certificate for the recommended mission-enabled setup:
 
 ```bash
 python santa_tracker.py
 ```
 
 Passwords entered through the interactive certificate prompts are not echoed.
+
+### TCP (unencrypted live CoT alternative)
+
+```bash
+python santa_tracker.py --mode tcp --host tak.example.com --port 8087 --interval 10
+```
+
+Replace the example host and port with the configured TAK Server CoT input. TCP alone does not encrypt or authenticate the live stream.
 
 ### UDP multicast (local TAK clients)
 
@@ -52,41 +83,7 @@ python santa_tracker.py --mode udp-mcast --mcast 239.2.3.1 --port 6969 --interva
 
 Use `--iface` and/or `--bind` to select a local IPv4 interface or bind address if necessary.
 
-### TCP (unencrypted CoT stream)
-
-```bash
-python santa_tracker.py --mode tcp --host tak.example.com --port 8087 --interval 10
-```
-
-Replace the example host and port with the configured TAK Server CoT input. TCP alone does not encrypt or authenticate the live stream.
-
-### TLS (encrypted CoT stream with a client certificate)
-
-```bash
-python santa_tracker.py --mode tls --host tak.example.com --port 8089 \
-  --cafile certs/ca.pem \
-  --p12file certs/tracker.p12 --p12pass 'CLIENT_PASSWORD' \
-  --interval 10
-```
-
-The CA can be a PEM or PKCS#12 trust bundle; if the server certificate is trusted by the default trust store, omit the CA options. See [Certificates and TLS](#certificates-and-tls) for the PEM client identity and PKCS#12 CA examples.
-
-### TAK Server with mission delivery history
-
-For a mix of ATAK, WinTAK and CloudTAK clients, try the installed iconset:
-
-```bash
-python santa_tracker.py --mode tcp --host tak.example.com --port 8087 \
-  --mission "Santa Tracker 2026" --mission-group Santa \
-  --mission-url https://tak.example.com:8443 \
-  --cafile certs/ca.pem \
-  --p12file certs/tracker.p12 --p12pass 'CLIENT_PASSWORD' \
-  --icon-mode iconset --interval 10
-```
-
-This sends only live CoT to the TCP input and writes completed deliveries through the separate HTTPS Missions API. The iconset ZIP is made available as a mission attachment for subscribers to import. You can also use UDP multicast or TLS for the live stream with the same mission options.
-
-For live-only tracking, omit all mission arguments. With no mission, no historical delivery markers are transmitted.
+The TCP and multicast examples above are live-only. If enabling a mission with either alternative, supply the same HTTPS mission and client certificate options as in the TLS example (an explicit `--mission-url` is required for multicast). Mission history always uses the separate certificate-authenticated HTTPS connection, never the unencrypted live CoT transport.
 
 ## What the tracker sends
 
@@ -133,11 +130,33 @@ The artwork includes four 64×64 transparent directional sleigh PNGs, a 48×48 S
 
 All modes preserve the destination pins, R&B, timing, UIDs, and mission behavior. The same CoT is sent to every client; the tracker cannot automatically choose a mode for each client.
 
-During development, embedded Base64 icons rendered in ATAK and TAKX, but not as custom images in WinTAK or CloudTAK. Installed iconsets worked in ATAK, WinTAK and CloudTAK; TAKX did not display the custom iconset in those tests. Client version, installation state and rendering precedence may affect the result. Verify with your own clients. Use `standard` if custom artwork is not important or cannot be rendered reliably.
+### Sprite compatibility by client
+
+Observed behavior with the original full-size Santa artwork, default Red team metadata, and the custom iconset installed when using `iconset`:
+
+| TAK client | Santa — Iconset | Santa — Base64 | Delivered present — Iconset | Delivered present — Base64 |
+| --- | --- | --- | --- | --- |
+| ATAK | ✅ | ✅ | ✅ | ✅ |
+| WinTAK | ✅ | ❌ | ✅ | ❌ |
+| TAKX | ❌ | ✅ | ❌ | ✅ |
+| CloudTAK | 🔴 Red TAK circle | 🔴 Red TAK circle | ✅ | ❌ |
+
+✅ Custom sprite renders · ❌ Custom sprite does not render · 🔴 Team symbol renders instead of the Santa sprite.
+
+Santa refers to both directional sleigh and chimney-delivery artwork. Delivered presents are completed mission markers. The table reports tested custom-artwork rendering, not general CoT, mission connectivity or Data Sync compatibility. Behavior can vary by client version and installation state.
+
+- **ATAK:** either custom icon mode works.
+- **WinTAK:** choose `iconset` for both Santa and delivered presents.
+- **TAKX:** choose `base64` for both Santa and delivered presents.
+- **CloudTAK:** choose `iconset` for delivered presents. With the default team metadata, CloudTAK displays Santa as a red TAK circle rather than the custom sprite in either mode.
+
+For mixed-client deployments, choose the mode that best serves the audience. There is currently no single custom icon mode that renders every sprite on all four clients. Use `standard` if custom artwork is not important or cannot be rendered reliably.
+
+The larger Santa sprites may appear visually offset from the marker anchor in ATAK. This is a known display limitation; the original sizes are retained for visibility and the underlying CoT coordinates are unaffected.
 
 The old experimental hybrid (two `usericon` entries in one CoT event) has been removed; CloudTAK rejected those events. Select one of the three supported modes.
 
-Santa belongs to the Red team by default via `<__group role="Santa Claus" name="Red"/>`. This gives clients that cannot use the custom art a team symbol to display, if supported. No explicit color tint is applied to Santa, but some clients may still prioritize the team symbol or tint the artwork. Use `--no-santa-team` to omit that detail. Destination and delivered-present markers are not assigned to Santa's team.
+Santa belongs to the Red team by default via `<__group role="Santa Claus" name="Red"/>`. This gives clients that cannot use the custom art a team symbol to display, if supported. **CloudTAK prioritizes the group/team element over `usericon` and renders Santa as a red TAK circle**, even with the iconset installed. No explicit color tint is applied to Santa. Use `--no-santa-team` to omit the team detail if you want to experiment with rendering precedence; CloudTAK sprite rendering without that detail is not established by the tests above. Destination and delivered-present markers are not assigned to Santa's team, which is why the present iconset artwork can render independently.
 
 ### Install the iconset
 
@@ -157,13 +176,16 @@ Export mode does not start broadcasting or contact TAK Server.
 
 ## Mission delivery history
 
+> [!IMPORTANT]
+> The Missions API requires HTTPS with a valid TAK client certificate and the corresponding private key. A CA trust bundle alone is not a client identity. The recommended setup is `--mode tls` with client authentication for both live CoT and mission history. TCP and UDP multicast remain valid live-stream alternatives, but neither replaces the separate mTLS API connection.
+
 ### Creation and access
 
 - `--mission NAME` enables history and identifies the destination mission. At initialization, including before takeoff, the tracker checks the mission and creates it if missing. An existing mission is reused; a permission or authentication failure does not trigger creation.
 - `--mission-group GROUP` specifies a group to use when creating a mission (default: `Santa`; repeat the option for multiple groups). Existing mission groups are not modified. The tracker's certificate must have the required group membership and mission creation/write permissions.
 - New missions are created with read-only subscriber access. The creator uses the owner subscription token; the tracker attempts to recover its subscription using the same client certificate and `SANTA` UID on restart.
 - `--mission-url` is the TAK HTTPS API origin, normally port 8443. It defaults to `https://HOST:8443` for TCP/TLS and must be supplied for UDP multicast. Do not include the `/Marti/api` suffix. Use a hostname matching the server's HTTPS certificate.
-- A client certificate (`--p12file` or `--certfile` / `--keyfile`) is required for mission access, even with an unencrypted TCP or multicast live stream.
+- A client identity (`--p12file` or `--certfile` / `--keyfile`) is mandatory for mission access. A trusted server certificate and appropriate mission permissions are also required. This applies regardless of the live CoT transport.
 
 Use **one tracker instance per mission** and a fresh mission for each year's flight or independent test. Subscribe to the mission in the TAK client's Data Sync interface to view the delivery history.
 
@@ -209,7 +231,7 @@ With no CA file, the TLS sender uses its default certificate trust and hostname 
 
 ### Client identity
 
-Use one of these methods when the server requires client authentication:
+Use one of these methods for client authentication. **A client certificate and its private key are mandatory when `--mission` is enabled.** They are also recommended for the live TLS connection and required when the configured TAK CoT input enforces client authentication:
 
 | Identity format | Options |
 | --- | --- |
@@ -255,7 +277,7 @@ Use `python santa_tracker.py --help` to see the current usage.
 | `--p12file FILE` | PKCS#12 client identity. |
 | `--p12pass PASSWORD` | Optional PKCS#12 client password. |
 | `--insecure` | Disable server verification for isolated testing only. |
-| `--mission NAME` | Enable mission delivery history; create if missing. |
+| `--mission NAME` | Enable mission delivery history; create if missing. Requires HTTPS and a client certificate/private key. |
 | `--mission-url URL` | HTTPS API origin (default https://HOST:8443 for TCP/TLS). |
 | `--mission-group GROUP` | Group(s) for mission creation (default Santa; repeatable). |
 | `--no-mission-iconset` | Do not attach the downloadable iconset to the mission. |
@@ -290,7 +312,7 @@ The tests cover synthetic route timing, arrival/departure behavior, counts, miss
 - **Updating an existing checkout:** Stop the old tracker first, switch to the main branch, and update using `git pull --ff-only`. Run the updated script with the appropriate icon mode and certificate options. Remove any obsolete `--icon-mode hybrid` or `--hybrid-order` arguments.
 - **Testing a different icon mode:** Use a fresh mission, and let stale live markers expire or remove them locally if the client caches the old artwork. Previously completed mission markers are not rewritten.
 - **No custom icons:** Verify the client supports the selected mode. Download/import the iconset when using iconset mode. Try `--no-santa-team` if the team symbol or tint overrides the artwork, or `--icon-mode standard` to use native/stock symbols.
-- **No historical deliveries:** Verify the mission name, certificate permissions, group membership and API URL. Subscribe to the mission and download/sync the feed in the client. Inspect the console's readback progress rather than relying on an upload success message.
+- **No historical deliveries:** Verify the mission name, HTTPS API URL, client certificate and private key, trust bundle, certificate permissions and group membership. Subscribe to the mission and download/sync the feed in the client. Inspect the console's readback progress rather than relying on an upload success message.
 - **TLS verification error:** Verify certificate validity, trust bundle and passwords. When using default trust, the server must be trusted and have a matching name. Omission of a CA no longer disables verification on the live TLS stream.
 - **Mission removed while running:** Restart the tracker with the desired mission name. It never clears or deletes a mission automatically.
 - **Old markers remain after upgrading:** Older releases broadcast historical stops as live CoT. Remove those old markers locally or let them expire; this version does not issue broad deletes for old city IDs.
