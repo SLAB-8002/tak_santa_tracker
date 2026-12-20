@@ -1232,8 +1232,10 @@ class MissionPublisher:
         self.groups = list(groups) if groups else ["Santa"]
         self.initialized = False
         self.token = None
+        self.mission_guid = None
         self.confirmed = {}  # uid -> stage (1: arrived, 2: complete)
         self.attempted = {}
+        self.last_progress = None
 
     @staticmethod
     def check_response(response):
@@ -1303,6 +1305,37 @@ class MissionPublisher:
             timeout=5, allow_redirects=False,
         )
 
+    def get_mission_guid(self):
+        # The server normally restricts a map-item UID to its original
+        # mission. Use its GUID (not just its name) to isolate separate tests
+        # and newly created missions that reuse a previously deleted name.
+        response = self.session.get(
+            self.url, headers=self.mission_headers, timeout=5, allow_redirects=False,
+        )
+        self.check_response(response)
+        result = response.json()
+        missions = result.get("data") if isinstance(result, dict) else None
+        matches = [m for m in missions if isinstance(m, dict) and
+                   str(m.get("name", "")).strip().casefold() == self.name.strip().casefold()
+                   ] if isinstance(missions, list) else []
+        if len(matches) != 1:
+            raise ValueError("Expected one named mission in metadata response")
+        try:
+            return uuid.UUID(str(matches[0]["guid"]))
+        except (KeyError, ValueError, TypeError) as e:
+            raise ValueError("Mission metadata has no valid GUID") from e
+
+    def scoped_visits(self, visits):
+        for visit in visits:
+            legacy_uid = visit["uid"]
+            scoped_uid = "SANTA-VISIT-" + str(uuid.uuid5(self.mission_guid, legacy_uid))
+            # Keep legacy markers that actually exist in THIS mission so an
+            # existing arrival can be completed without creating a duplicate.
+            # Otherwise never attempt to put an old global UID in a new feed.
+            uid = (legacy_uid if legacy_uid in self.confirmed and
+                   scoped_uid not in self.confirmed else scoped_uid)
+            yield {**visit, "uid": uid}
+
     def confirm_cots(self, response):
         self.check_response(response)
         root = ET.fromstring(response.content)
@@ -1337,7 +1370,6 @@ class MissionPublisher:
         return self.confirmed.get(uid, 0) < stage
 
     def sync(self, visits):
-        pending = [v for v in visits if self.is_pending(v)]
         if not self.initialized:
             # Check/create at startup, even before takeoff or with no deliveries.
             # Obtain a prior token first so an existing read-only mission works
@@ -1350,14 +1382,22 @@ class MissionPublisher:
                 self.create_mission()
                 response = self.get_cot()
             self.confirm_cots(response)
+            self.mission_guid = self.get_mission_guid()
             self.initialized = True
             if self.verbose:
-                print(f"[MISSION] Ready: {self.name!r}")
-        elif not pending:
-            return
-        else:
+                print(f"[MISSION] Ready: {self.name!r} (GUID: {self.mission_guid})")
+        elif any(self.is_pending(v) for v in self.scoped_visits(visits)):
             self.confirm_cots(self.get_cot())
 
+        scoped = list(self.scoped_visits(visits))
+        pending = [v for v in scoped if self.is_pending(v)]
+        completed = sum(v["complete"] for v in scoped)
+        confirmed_complete = sum(v["complete"] and not self.is_pending(v) for v in scoped)
+        progress = (len(scoped) - len(pending), len(scoped), confirmed_complete, completed)
+        if self.verbose and progress != self.last_progress:
+            print(f"[MISSION] Readback confirmed {progress[0]}/{progress[1]} delivery markers "
+                  f"({confirmed_complete}/{completed} completed); {len(pending)} missing or awaiting update")
+        self.last_progress = progress
         now = time.monotonic()
         pending = [v for v in pending if self.is_pending(v)
                    and now - self.attempted.get(self.visit_key(v), float("-inf")) >= self.retry_seconds]

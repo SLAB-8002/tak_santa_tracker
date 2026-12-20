@@ -84,12 +84,20 @@ The tracker reads existing mission CoTs using
 or not-yet-completed delivery CoTs using
 `PUT /Marti/api/missions/{name}/contents/missionpackage?creatorUid=SANTA`.
 TAK Server routes the package's CoTs into the mission. Visit UIDs are
-deterministic for a particular flight and stop, and distinct from the
-live UIDs. Restarting midway through the flight backfills missing stops
-and resumes an in-progress visit without creating duplicate markers.
+deterministic for the mission's server-assigned GUID, flight, and stop,
+and distinct from the live UIDs. TAK Server enables strict mission UID
+membership by default, so reusing the same delivery UID across separate
+missions can cause the server to reject the item even after accepting
+the ZIP. The tracker reads the mission GUID during initialization to
+prevent this collision. Restarting midway through the flight backfills
+missing stops and resumes an in-progress visit without creating duplicate
+markers. Legacy global UIDs already present in the selected mission are
+kept; missing stops use the new mission-scoped UIDs.
 The tracker checks the marker's delivery status as well as its UID on
 readback, so an existing arrival marker never suppresses the departure
-update. Unconfirmed writes are retried after 30 seconds, independently
+update. The console reports how many expected delivery markers and
+completed stops have been read back, rather than treating an HTTP success
+as confirmation. Unconfirmed writes are retried after 30 seconds, independently
 for each stage. Previously completed markers are recognized and retained,
 including if playback is moved backwards. Existing green pins from a
 previous revision are not rewritten just to change their appearance.
@@ -315,4 +323,4 @@ On Ctrl+C, the tracker force-deletes the next destination marker and R&B arrow. 
 python3 -m unittest -v test_santa_tracker
 ```
 
-The tests use synthetic route data and mocked TAK Server responses to exercise arrival/departure timing, per-stop counts, mission creation, owner-token recovery, mission ZIP payloads, restart backfill, phase-specific retries, embedded icon encoding/direction and live CoT isolation. To validate on a real server, subscribe one TAK client to a test mission and leave a second client unsubscribed. Both should receive only the current live track (with Santa facing the next destination), next destination, and R&B. At an unvisited stop, verify that mission subscribers see a yellow arrival marker, then that the same marker becomes a present icon with the final counts on departure. Restart during a stop and verify that the arrival marker and the completed marker share a single UID, with no duplicate pin or premature final count. Confirm custom icon rendering in your TAK clients before relying on it.
+The tests use synthetic route data and mocked TAK Server responses to exercise arrival/departure timing, per-stop counts, mission creation, owner-token recovery, mission ZIP payloads, mission-scoped UIDs, partial readback, restart backfill, phase-specific retries, embedded icon encoding/direction and live CoT isolation. To validate on a real server, subscribe one TAK client to a test mission and leave a second client unsubscribed. Both should receive only the current live track (with Santa facing the next destination), next destination, and R&B. At an unvisited stop, verify that mission subscribers see a yellow arrival marker, then that the same marker becomes a present icon with the final counts on departure. Restart during a stop and verify that the arrival marker and the completed marker share a single UID, with no duplicate pin or premature final count. Repeat the same mid-flight test in another mission; verify that all expected markers are confirmed by the readback log before testing the clients' download behavior. Confirm custom icon rendering in your TAK clients before relying on it.

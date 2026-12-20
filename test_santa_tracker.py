@@ -4,6 +4,7 @@ import hashlib
 import io
 import struct
 import unittest
+import uuid
 from unittest.mock import Mock, patch
 import xml.etree.ElementTree as ET
 import zipfile
@@ -162,12 +163,18 @@ class DeliveryTests(unittest.TestCase):
 class MissionPublisherTests(unittest.TestCase):
     def setUp(self):
         self.session = Mock()
+        self.guid = uuid.UUID("17fb54f7-8d3d-4298-a335-15a873dac89a")
+        self.metadata = response(json_data={"data": [{"name": "Santa 2026", "guid": str(self.guid)}]})
         self.session.get.return_value = response()
         self.session.get.side_effect = lambda url, **kw: (
-            response(status=404) if url.endswith("/subscription") else self.session.get.return_value)
+            response(status=404) if url.endswith("/subscription") else
+            self.session.get.return_value if url.endswith("/cot") else self.metadata)
         self.session.put.return_value = response()
         self.publisher = tracker.MissionPublisher("https://tak.example.com:8443", "Santa 2026", self.session, False)
         self.completed = visits(5)
+
+    def scoped_uid(self, visit):
+        return "SANTA-VISIT-" + str(uuid.uuid5(self.guid, visit["uid"]))
 
     def test_rest_upload_and_restart_backfill(self):
         existing = tracker.build_delivery_cot(self.completed[0])
@@ -175,17 +182,16 @@ class MissionPublisherTests(unittest.TestCase):
         root.append(ET.fromstring(existing))
         self.session.get.return_value = response(ET.tostring(root))
         self.publisher.sync(self.completed)
-        self.assertEqual(self.session.get.call_args.args[0],
-                         "https://tak.example.com:8443/Marti/api/missions/Santa%202026/cot")
+        self.assertEqual(self.session.get.call_args.args[0], self.publisher.url)
         call = self.session.put.call_args
         self.assertTrue(call.args[0].endswith("/contents/missionpackage"))
         self.assertEqual(call.kwargs["params"], {"creatorUid": "SANTA"})
         self.assertFalse(call.kwargs["allow_redirects"])
         self.assertEqual([e.get("uid") for e in read_package(call.kwargs["data"])],
-                         [self.completed[1]["uid"]])
+                         [self.scoped_uid(self.completed[1])])
         self.publisher.sync(self.completed)
         self.session.put.assert_called_once()
-        root.append(ET.fromstring(tracker.build_delivery_cot(self.completed[1])))
+        root.append(read_package(call.kwargs["data"])[0])
         self.session.get.return_value = response(ET.tostring(root))
         self.publisher.sync(self.completed)
         self.assertEqual(len(self.publisher.confirmed), 2)
@@ -204,7 +210,7 @@ class MissionPublisherTests(unittest.TestCase):
         with patch.object(tracker.time, "monotonic", return_value=105):
             self.publisher.sync(active)
         self.session.put.assert_called_once()
-        self.assertEqual(self.publisher.confirmed[active[0]["uid"]], 1)
+        self.assertEqual(self.publisher.confirmed[self.scoped_uid(active[0])], 1)
         # The completed phase must be eligible immediately, even if arrival
         # was uploaded less than 30 seconds ago.
         with patch.object(tracker.time, "monotonic", return_value=110):
@@ -218,7 +224,7 @@ class MissionPublisherTests(unittest.TestCase):
         self.session.get.return_value = response(ET.tostring(root))
         self.publisher.sync(finished)
         self.publisher.sync(finished)
-        self.assertEqual(self.publisher.confirmed[active[0]["uid"]], 2)
+        self.assertEqual(self.publisher.confirmed[self.scoped_uid(active[0])], 2)
         self.assertEqual(self.session.put.call_count, 2)
 
     def test_restart_with_arrival_marker_still_updates_completion(self):
@@ -227,8 +233,9 @@ class MissionPublisherTests(unittest.TestCase):
         self.session.get.return_value = response(ET.tostring(root))
         self.publisher.sync(visits(3))
         self.session.put.assert_called_once()
-        self.assertIn("Status: Delivery Complete",
-                      read_package(self.session.put.call_args.kwargs["data"])[0].findtext("detail/remarks"))
+        updated = read_package(self.session.put.call_args.kwargs["data"])[0]
+        self.assertEqual(updated.get("uid"), visits(2)[0]["uid"])
+        self.assertIn("Status: Delivery Complete", updated.findtext("detail/remarks"))
 
     def test_legacy_completed_marker_not_reuploaded_or_downgraded(self):
         root = ET.Element("events")
@@ -296,7 +303,7 @@ class MissionPublisherTests(unittest.TestCase):
     def test_create_preflight_and_upload_with_owner_token(self):
         self.session.get.side_effect = [
             response(status=404), response(status=404), response(),
-            response(),
+            self.metadata, response(),
         ]
         self.session.put.side_effect = [
             response(json_data={"data": [{"name": "Santa 2026", "token": "owner-token"}]}),
@@ -324,7 +331,7 @@ class MissionPublisherTests(unittest.TestCase):
     def test_existing_mission_recovers_token_without_create(self):
         self.session.get.side_effect = [
             response(json_data={"data": {"token": "recovered-token"}}),
-            response(),
+            response(), self.metadata,
         ]
         self.publisher.sync(self.completed)
         self.session.put.assert_called_once()
@@ -335,7 +342,7 @@ class MissionPublisherTests(unittest.TestCase):
     def test_create_conflict_checks_existing_without_second_create(self):
         self.session.get.side_effect = [
             response(status=404), response(status=404),
-            response(json_data={"data": {"token": "recovered-token"}}), response(),
+            response(json_data={"data": {"token": "recovered-token"}}), response(), self.metadata,
         ]
         self.session.put.return_value = response(status=409)
         self.publisher.sync([])
@@ -345,7 +352,7 @@ class MissionPublisherTests(unittest.TestCase):
 
     def test_gone_mission_uses_configured_group(self):
         self.publisher.groups = ["Christmas", "Family"]
-        self.session.get.side_effect = [response(status=410), response(status=410), response()]
+        self.session.get.side_effect = [response(status=410), response(status=410), response(), self.metadata]
         self.session.put.return_value = response(json_data={"data": [
             {"name": "Santa 2026", "token": "owner-token"}
         ]})
@@ -355,7 +362,7 @@ class MissionPublisherTests(unittest.TestCase):
     def test_creation_timeout_recovers_without_creating_twice(self):
         self.session.get.side_effect = [
             response(status=404), response(status=404),
-            response(json_data={"data": {"token": "recovered-token"}}), response(),
+            response(json_data={"data": {"token": "recovered-token"}}), response(), self.metadata,
         ]
         self.session.put.side_effect = requests.Timeout()
         with self.assertRaises(requests.Timeout):
@@ -397,6 +404,57 @@ class MissionPublisherTests(unittest.TestCase):
         self.session.put.assert_called_once()
         self.assertFalse(self.publisher.initialized)
 
+    def test_distinct_mission_guids_do_not_reuse_delivery_uids(self):
+        # Strict UID membership: emulate a server that accepts an item only
+        # in the first mission to claim its UID. An HTTP 200 does not prove
+        # that all submitted CoTs made it into the feed.
+        claimed = {v["uid"] for v in self.completed}
+        for guid in (self.guid, uuid.UUID("25241137-fb87-4cb4-a95f-848ae7e7bd2a")):
+            self.metadata = response(json_data={"data": [{"name": "Santa 2026", "guid": str(guid)}]})
+            self.session.get.return_value = response()
+            publisher = tracker.MissionPublisher("https://tak.example.com:8443", "Santa 2026", self.session, False)
+            publisher.sync(self.completed)
+            events = read_package(self.session.put.call_args.kwargs["data"])
+            root = ET.Element("events")
+            for e in events:
+                if e.get("uid") not in claimed:
+                    root.append(e)
+                    claimed.add(e.get("uid"))
+            self.session.get.return_value = response(ET.tostring(root))
+            publisher.sync(self.completed)
+            self.assertEqual(publisher.last_progress, (2, 2, 2, 2))
+            self.assertTrue(all(e.find("detail/usericon").get("iconsetpath").startswith("base64://")
+                                for e in root))
+            # Restart with the same mission GUID, even with a changed name
+            # supplied by the server for a different test above.
+            restarted = tracker.MissionPublisher("https://tak.example.com:8443", "Santa 2026", self.session, False)
+            self.session.put.reset_mock()
+            restarted.sync(self.completed)
+            self.assertEqual(restarted.last_progress, (2, 2, 2, 2))
+            self.session.put.assert_not_called()
+
+    def test_partial_readback_counts_and_retries_only_missing_scoped_uid(self):
+        with patch.object(tracker.time, "monotonic", return_value=100):
+            self.publisher.sync(self.completed)
+        events = read_package(self.session.put.call_args.kwargs["data"])
+        root = ET.Element("events")
+        root.append(events[0])
+        self.session.get.return_value = response(ET.tostring(root))
+        with patch.object(tracker.time, "monotonic", return_value=110):
+            self.publisher.sync(self.completed)
+        self.assertEqual(self.publisher.last_progress, (1, 2, 1, 2))
+        self.session.put.assert_called_once()
+        with patch.object(tracker.time, "monotonic", return_value=131):
+            self.publisher.sync(self.completed)
+        self.assertEqual([e.get("uid") for e in read_package(self.session.put.call_args.kwargs["data"])],
+                         [events[1].get("uid")])
+
+    def test_invalid_mission_guid_never_uploads(self):
+        self.metadata = response(json_data={"data": [{"name": "Santa 2026", "guid": "invalid"}]})
+        with self.assertRaises(ValueError):
+            self.publisher.sync(self.completed)
+        self.session.put.assert_not_called()
+        self.assertFalse(self.publisher.initialized)
 
 
 class ConfigurationTests(unittest.TestCase):
