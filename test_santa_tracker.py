@@ -1,5 +1,8 @@
 import argparse
+import base64
+import hashlib
 import io
+import struct
 import unittest
 from unittest.mock import Mock, patch
 import xml.etree.ElementTree as ET
@@ -50,6 +53,41 @@ def read_package(payload):
         return [ET.fromstring(z.read(name)) for name in z.namelist() if name.endswith(".cot")]
 
 
+def decode_icon(path):
+    assert path.startswith("base64://")
+    payload = path[len("base64://"):]
+    return base64.b64decode(payload + "=" * (-len(payload) % 4), altchars=b"-_", validate=True)
+
+
+class IconTests(unittest.TestCase):
+    def test_original_santa_sprites_exact_png_bytes(self):
+        expected = {
+            "N": "9fef4eb862745e03646441651f26b062beed824b75404cd6a83e3e8f147a07f7",
+            "S": "f99227e9608a1468dab47a7d67c5d09ab8127d62be79790791fb9ddcfee0162c",
+            "E": "2f55c7ae5e1ed2f950600d2a27fa08c7f119199b983b132ce1b6f6085de3e209",
+            "W": "bcf988315f7a69f2658f84c6f331ef5aac754ef16ac72169bf2e5a285e111069",
+        }
+        for direction, digest in expected.items():
+            png = decode_icon("base64://" + tracker.tak_icon_b64(getattr(tracker, "SANTA_ICON_" + direction)))
+            self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+            self.assertEqual(struct.unpack("!2I", png[16:24]), (64, 64))
+            self.assertEqual(hashlib.sha256(png).hexdigest(), digest)
+
+    def test_bearing_bins_and_default(self):
+        for degrees, direction in [(None, "S"), (0, "N"), (44.9, "N"), (45, "E"), (134.9, "E"),
+                                   (135, "S"), (224.9, "S"), (225, "W"), (314.9, "W"),
+                                   (315, "N"), (360, "N"), (-90, "W")]:
+            with self.subTest(degrees=degrees):
+                self.assertEqual(tracker.santa_icon_for_bearing(degrees), getattr(tracker, "SANTA_ICON_" + direction))
+        self.assertEqual(tracker.tak_icon_b64(" +/8=\n"), "-_8")
+
+    def test_present_icon_is_transparent_rgba_png(self):
+        png = decode_icon("base64://" + tracker.tak_icon_b64(tracker.PRESENT_ICON))
+        self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(struct.unpack("!2I", png[16:24]), (32, 32))
+        self.assertEqual(png[25], 6)  # PNG RGBA color type
+
+
 class DeliveryTests(unittest.TestCase):
     def test_arrived_stops_and_completed_cumulative_deltas(self):
         self.assertEqual(visits(1.99), [])
@@ -92,7 +130,10 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(arrival.get("time"), arrival.get("start"))
         self.assertLess(arrival.get("time"), departure.get("time"))
         self.assertEqual(arrival.find("detail/color").get("argb"), "-256")
-        self.assertEqual(departure.find("detail/color").get("argb"), "-16711936")
+        self.assertEqual(departure.find("detail/color").get("argb"), "-1")
+        self.assertFalse(arrival.find("detail/usericon").get("iconsetpath").startswith("base64://"))
+        self.assertEqual(departure.find("detail/usericon").get("iconsetpath"),
+                         "base64://" + tracker.tak_icon_b64(tracker.PRESENT_ICON))
         self.assertIn("Status: Delivering Toys", arrival.findtext("detail/remarks"))
         self.assertNotIn("Presents delivered", arrival.findtext("detail/remarks"))
         self.assertNotIn("Departure", arrival.findtext("detail/remarks"))
@@ -419,12 +460,23 @@ class LiveTests(unittest.TestCase):
             mission = Mock()
             events = self.run_tick(minute, mission)
             self.assertEqual(events[0].get("uid"), tracker.SANTA_UUID)
+            self.assertEqual(events[0].find("detail/usericon").get("iconsetpath"),
+                             "base64://" + tracker.tak_icon_b64(tracker.SANTA_ICON_S))
             self.assertEqual([e.find("detail/link").get("uid") for e in events[1:]],
                              [tracker.RB_UUID, tracker.NEXT_UUID])
             if minute < 0:
                 mission.sync.assert_called_once_with([])
             else:
                 self.assertEqual(len(mission.sync.call_args.args[0]), 2)
+
+    def test_live_santa_icon_follows_bearing_without_changing_other_markers(self):
+        # Synthetic Alpha -> Bravo leg is eastward, including while at Alpha.
+        for minutes in (2, 3.5):
+            events = self.run_tick(minutes)
+            self.assertEqual(events[0].find("detail/usericon").get("iconsetpath"),
+                             "base64://" + tracker.tak_icon_b64(tracker.SANTA_ICON_E))
+            self.assertFalse(events[1].find("detail/usericon").get("iconsetpath").startswith("base64://"))
+            self.assertIsNone(events[2].find("detail/usericon"))
 
     def test_arrival_switches_live_destination_and_publishes_active_mission_visit(self):
         mission = Mock()

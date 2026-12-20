@@ -29,6 +29,13 @@ the final destination, and on Ctrl+C, the next marker and arrow are
 force-deleted. Santa's live remarks show the next destination or flight
 status but no present counts.
 
+Santa uses the original four embedded 64x64 PNG sprites from the prior
+simulation script. The icon faces north, east, south or west according
+to the bearing from Santa to the next destination; the south-facing
+sprite is used when no bearing is available, including before takeoff.
+Icons are transmitted in the CoT `usericon` detail using a URL-safe
+`base64://` path. No image files or installed icon set are needed.
+
 ### Optional mission history
 
 Set `--mission` to the desired TAK Server mission name. The tracker
@@ -54,7 +61,8 @@ Visited delivery stops are published exclusively to that mission, even
 when the live stream uses multicast or unencrypted TCP. On arrival, the
 tracker creates a yellow marker with `Status: Delivering Toys` and the
 arrival time. It does not publish final counts while Santa is on the ground.
-At departure, the tracker updates the **same UID** to a green marker with
+At departure, the tracker updates the **same UID** to a red-and-gold
+present icon (an embedded 32x32 transparent PNG) with
 `Status: Delivery Complete` and:
 
 - City/region and position from the route;
@@ -80,8 +88,9 @@ and resumes an in-progress visit without creating duplicate markers.
 The tracker checks the marker's delivery status as well as its UID on
 readback, so an existing arrival marker never suppresses the departure
 update. Unconfirmed writes are retried after 30 seconds, independently
-for each stage. Completed markers from the older departure-only version
-are recognized and retained, including if playback is moved backwards.
+for each stage. Previously completed markers are recognized and retained,
+including if playback is moved backwards. Existing green pins from a
+previous revision are not rewritten just to change their appearance.
 
 If the mission API fails, the tracker logs a warning and retries without
 broadcasting historical markers over the live connection. Omitting
@@ -304,4 +313,4 @@ On Ctrl+C, the tracker force-deletes the next destination marker and R&B arrow. 
 python3 -m unittest -v test_santa_tracker
 ```
 
-The tests use synthetic route data and mocked TAK Server responses to exercise arrival/departure timing, per-stop counts, mission creation, owner-token recovery, mission ZIP payloads, restart backfill, phase-specific retries, and live CoT isolation. To validate on a real server, subscribe one TAK client to a test mission and leave a second client unsubscribed. Both should receive only the current live track, next destination, and R&B. At an unvisited stop, verify that mission subscribers see a yellow arrival marker, then that the same marker turns green with the final counts on departure. Restart during a stop and verify that the arrival marker and the completed marker share a single UID, with no duplicate pin or premature final count.
+The tests use synthetic route data and mocked TAK Server responses to exercise arrival/departure timing, per-stop counts, mission creation, owner-token recovery, mission ZIP payloads, restart backfill, phase-specific retries, embedded icon encoding/direction and live CoT isolation. To validate on a real server, subscribe one TAK client to a test mission and leave a second client unsubscribed. Both should receive only the current live track (with Santa facing the next destination), next destination, and R&B. At an unvisited stop, verify that mission subscribers see a yellow arrival marker, then that the same marker becomes a present icon with the final counts on departure. Restart during a stop and verify that the arrival marker and the completed marker share a single UID, with no duplicate pin or premature final count. Confirm custom icon rendering in your TAK clients before relying on it.
