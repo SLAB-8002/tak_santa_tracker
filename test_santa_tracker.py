@@ -234,7 +234,10 @@ class MissionPublisherTests(unittest.TestCase):
             response(status=404) if url.endswith("/subscription") else
             self.session.get.return_value if url.endswith("/cot") else self.metadata)
         self.session.put.return_value = response()
-        self.publisher = tracker.MissionPublisher("https://tak.example.com:8443", "Santa 2026", self.session, False)
+        # Isolate the original delivery/backfill tests from the independent
+        # iconset resource upload; the new tests exercise the default below.
+        self.publisher = tracker.MissionPublisher("https://tak.example.com:8443", "Santa 2026", self.session,
+                                                 False, publish_iconset=False)
         self.completed = visits(5)
 
     def scoped_uid(self, visit):
@@ -243,13 +246,104 @@ class MissionPublisherTests(unittest.TestCase):
     def test_mission_updates_use_selected_icon_mode(self):
         for mode in ("iconset", "standard"):
             publisher = tracker.MissionPublisher("https://tak.example.com:8443", "Santa 2026",
-                                                 self.session, False, icon_mode=mode)
+                                                 self.session, False, icon_mode=mode, publish_iconset=False)
             publisher.sync(self.completed)
             events = read_package(self.session.put.call_args.kwargs["data"])
             expected = f"{tracker.ICONSET_UID}/Santa/present.png" if mode == "iconset" else tracker.STOCK_ICON_PATH
             self.assertEqual(len(events), 2)
             for event in events:
                 self.assertEqual(event.find("detail/usericon").get("iconsetpath"), expected)
+
+    def iconset_metadata(self, contents):
+        return response(json_data={"data": [{"name": "Santa 2026", "guid": str(self.guid),
+                                              "contents": contents}]})
+
+    def new_iconset_publisher(self):
+        return tracker.MissionPublisher("https://tak.example.com:8443", "Santa 2026", self.session, False)
+
+    def test_iconset_uploaded_on_preflight_and_confirmed_without_duplicates(self):
+        self.metadata = self.iconset_metadata([])
+        publisher = self.new_iconset_publisher()
+        with patch.object(tracker.time, "monotonic", return_value=100):
+            publisher.sync([])
+        self.session.put.assert_called_once()
+        call = self.session.put.call_args
+        self.assertTrue(call.args[0].endswith("/contents/missionpackage"))
+        self.assertEqual(call.kwargs["params"], {"creatorUid": "SANTA"})
+        with zipfile.ZipFile(io.BytesIO(call.kwargs["data"])) as outer:
+            self.assertEqual(set(outer.namelist()), {tracker.ICONSET_FILENAME, "MANIFEST/manifest.xml"})
+            iconset = outer.read(tracker.ICONSET_FILENAME)
+            self.assertEqual(iconset, publisher.iconset_zip)
+            self.assertEqual(iconset, (Path(__file__).with_name("iconsets") / tracker.ICONSET_FILENAME).read_bytes())
+            manifest = ET.fromstring(outer.read("MANIFEST/manifest.xml"))
+            self.assertEqual(manifest.find("Contents/Content").get("zipEntry"), tracker.ICONSET_FILENAME)
+        self.assertFalse(publisher.iconset_confirmed)
+        self.metadata = self.iconset_metadata([{"data": {"name": tracker.ICONSET_FILENAME,
+                                                         "hash": hashlib.sha256(iconset).hexdigest()}}])
+        with patch.object(tracker.time, "monotonic", return_value=110):
+            publisher.sync([])
+        self.assertTrue(publisher.iconset_confirmed)
+        publisher.sync([])
+        self.session.put.assert_called_once()
+        restarted = self.new_iconset_publisher()
+        restarted.sync([])
+        self.assertTrue(restarted.iconset_confirmed)
+        self.session.put.assert_called_once()
+
+    def test_iconset_uploaded_after_creating_new_empty_mission_with_owner_token(self):
+        self.metadata = self.iconset_metadata([])
+        self.session.get.side_effect = [response(status=404), response(status=404), response(), self.metadata]
+        self.session.put.side_effect = [
+            response(json_data={"data": [{"name": "Santa 2026", "token": "owner"}]}), response(),
+        ]
+        publisher = self.new_iconset_publisher()
+        publisher.sync([])
+        self.assertEqual(self.session.put.call_count, 2)
+        create, upload = self.session.put.call_args_list
+        self.assertEqual(create.args[0], publisher.url)
+        self.assertTrue(upload.args[0].endswith("/contents/missionpackage"))
+        self.assertEqual(upload.kwargs["headers"]["MissionAuthorization"], "Bearer owner")
+
+    def test_iconset_retry_after_ambiguous_result_and_old_hash(self):
+        self.metadata = self.iconset_metadata([{"data": {"name": tracker.ICONSET_FILENAME, "hash": "old"}}])
+        publisher = self.new_iconset_publisher()
+        self.session.put.side_effect = requests.Timeout()
+        with patch.object(tracker.time, "monotonic", return_value=100):
+            publisher.sync([])
+        self.session.put.side_effect = None
+        with patch.object(tracker.time, "monotonic", return_value=110):
+            publisher.sync([])
+        self.session.put.assert_called_once()
+        with patch.object(tracker.time, "monotonic", return_value=131):
+            publisher.sync([])
+        self.assertEqual(self.session.put.call_count, 2)
+        # Readback (flat Resource variant) prevents any further retry.
+        self.metadata = self.iconset_metadata([{"hash": publisher.iconset_hash}])
+        publisher.sync([])
+        self.assertTrue(publisher.iconset_confirmed)
+        self.session.put.assert_called()
+        self.assertEqual(self.session.put.call_count, 2)
+
+    def test_iconset_error_does_not_block_completed_deliveries(self):
+        self.metadata = self.iconset_metadata([])
+        self.session.put.side_effect = [requests.Timeout(), response()]
+        publisher = self.new_iconset_publisher()
+        publisher.sync(self.completed)
+        self.assertEqual(self.session.put.call_count, 2)
+        deliveries = read_package(self.session.put.call_args.kwargs["data"])
+        self.assertEqual(len(deliveries), 2)
+        self.assertTrue(all("Status: Delivery Complete" in e.findtext("detail/remarks") for e in deliveries))
+
+    def test_unknown_contents_does_not_blindly_upload_iconset(self):
+        publisher = self.new_iconset_publisher()
+        publisher.sync([])
+        self.session.put.assert_not_called()
+        self.assertFalse(publisher.iconset_confirmed)
+
+    def test_iconset_opt_out_even_when_missing(self):
+        self.metadata = self.iconset_metadata([])
+        self.publisher.sync([])
+        self.session.put.assert_not_called()
 
     def test_rest_upload_and_restart_backfill(self):
         existing = tracker.build_delivery_cot(self.completed[0])
@@ -480,7 +574,8 @@ class MissionPublisherTests(unittest.TestCase):
         for guid in (self.guid, uuid.UUID("25241137-fb87-4cb4-a95f-848ae7e7bd2a")):
             self.metadata = response(json_data={"data": [{"name": "Santa 2026", "guid": str(guid)}]})
             self.session.get.return_value = response()
-            publisher = tracker.MissionPublisher("https://tak.example.com:8443", "Santa 2026", self.session, False)
+            publisher = tracker.MissionPublisher("https://tak.example.com:8443", "Santa 2026", self.session,
+                                                 False, publish_iconset=False)
             publisher.sync(self.completed)
             events = read_package(self.session.put.call_args.kwargs["data"])
             root = ET.Element("events")
@@ -495,7 +590,8 @@ class MissionPublisherTests(unittest.TestCase):
                                 for e in root))
             # Restart with the same mission GUID, even with a changed name
             # supplied by the server for a different test above.
-            restarted = tracker.MissionPublisher("https://tak.example.com:8443", "Santa 2026", self.session, False)
+            restarted = tracker.MissionPublisher("https://tak.example.com:8443", "Santa 2026", self.session,
+                                                False, publish_iconset=False)
             self.session.put.reset_mock()
             restarted.sync(self.completed)
             self.assertEqual(restarted.last_progress, (2, 2, 2, 2))
@@ -530,6 +626,9 @@ class ConfigurationTests(unittest.TestCase):
         base = ["santa_tracker.py", "--mode", "tcp", "--host", "tak.example.com"]
         with patch("sys.argv", base):
             self.assertEqual(tracker.parse_args().icon_mode, "base64")
+            self.assertFalse(tracker.parse_args().no_mission_iconset)
+        with patch("sys.argv", base + ["--no-mission-iconset"]):
+            self.assertTrue(tracker.parse_args().no_mission_iconset)
         for mode in tracker.ICON_MODES:
             with patch("sys.argv", base + ["--icon-mode", mode]):
                 self.assertEqual(tracker.parse_args().icon_mode, mode)

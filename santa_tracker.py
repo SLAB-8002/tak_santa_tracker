@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 from contextlib import ExitStack
 from getpass import getpass
 from io import BytesIO
@@ -42,6 +43,7 @@ RB_UUID = "SANTA-RB"
 # Stable ID shared by every client importing the Santa Tracker iconset ZIP.
 ICONSET_UID = "fda050be-1a73-5029-85f3-6369641e3765"
 ICONSET_GROUP = "Santa"
+ICONSET_FILENAME = "santa-tracker-icons.zip"
 STOCK_ICON_PATH = "ad78aafb-83a6-4c07-b2b9-a897a8b6a38f/Markers/wht-circle.png"
 ICON_MODES = ("base64", "iconset", "standard")
 
@@ -1066,6 +1068,26 @@ def build_iconset_archive():
             write(f"{ICONSET_GROUP}/{filename}", png)
     return buffer.getvalue()
 
+
+def mission_iconset_archive():
+    """Prefer the shipped ZIP so its server hash is identical across hosts.
+
+    A standalone copy of the script can still generate the archive itself.
+    Verify the bundled ZIP's entries against the current embedded artwork
+    before using it, in case the script and package were updated separately.
+    """
+    generated = build_iconset_archive()
+    path = Path(__file__).with_name("iconsets") / ICONSET_FILENAME
+    try:
+        shipped = path.read_bytes()
+        with zipfile.ZipFile(BytesIO(shipped)) as local, zipfile.ZipFile(BytesIO(generated)) as expected:
+            if (local.namelist() == expected.namelist()
+                    and all(local.read(name) == expected.read(name) for name in expected.namelist())):
+                return shipped
+    except (OSError, zipfile.BadZipFile):
+        pass
+    return generated
+
 def haversine_m(lat1, lon1, lat2, lon2) -> float:
     R = 6371000.0
     phi1, phi2 = deg2rad(lat1), deg2rad(lat2)
@@ -1425,6 +1447,25 @@ def build_delivery_package(visits, icon_mode="base64"):
     return buffer.getvalue()
 
 
+def build_iconset_mission_package(iconset_zip):
+    """Wrap the original iconset ZIP as one file in a TAK mission package.
+
+    The server extracts the outer package, not the inner iconset. Clients
+    download the unchanged iconset ZIP as a single mission file.
+    """
+    manifest = ET.Element("MissionPackageManifest", {"version": "2"})
+    config = ET.SubElement(manifest, "Configuration")
+    ET.SubElement(config, "Parameter", {"name": "name", "value": "Santa Tracker iconset"})
+    ET.SubElement(config, "Parameter", {"name": "uid", "value": str(uuid.uuid4())})
+    contents = ET.SubElement(manifest, "Contents")
+    ET.SubElement(contents, "Content", {"zipEntry": ICONSET_FILENAME, "ignore": "false"})
+    buffer = BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as package:
+        package.writestr(ICONSET_FILENAME, iconset_zip)
+        package.writestr("MANIFEST/manifest.xml", ET.tostring(manifest, encoding="utf-8", xml_declaration=True))
+    return buffer.getvalue()
+
+
 class MissionPublisher:
     """Create if absent, then write only to the selected TAK Server mission.
 
@@ -1432,7 +1473,8 @@ class MissionPublisher:
     the UID; stable UIDs and stage-specific retries handle restarts and
     ambiguous responses without suppressing a departure update.
     """
-    def __init__(self, base_url, name, session, verbose=True, retry_seconds=30, groups=None, icon_mode="base64"):
+    def __init__(self, base_url, name, session, verbose=True, retry_seconds=30, groups=None,
+                 icon_mode="base64", publish_iconset=True):
         self.name = name
         self.url = base_url.rstrip("/") + "/Marti/api/missions/" + quote(name, safe="")
         self.session = session
@@ -1440,6 +1482,10 @@ class MissionPublisher:
         self.retry_seconds = retry_seconds
         self.groups = list(groups) if groups else ["Santa"]
         self.icon_mode = icon_mode
+        self.iconset_zip = mission_iconset_archive() if publish_iconset else None
+        self.iconset_hash = hashlib.sha256(self.iconset_zip).hexdigest() if self.iconset_zip else None
+        self.iconset_confirmed = False
+        self.iconset_attempted = float("-inf")
         self.initialized = False
         self.token = None
         self.mission_guid = None
@@ -1515,10 +1561,7 @@ class MissionPublisher:
             timeout=5, allow_redirects=False,
         )
 
-    def get_mission_guid(self):
-        # The server normally restricts a map-item UID to its original
-        # mission. Use its GUID (not just its name) to isolate separate tests
-        # and newly created missions that reuse a previously deleted name.
+    def get_mission_metadata(self):
         response = self.session.get(
             self.url, headers=self.mission_headers, timeout=5, allow_redirects=False,
         )
@@ -1530,10 +1573,49 @@ class MissionPublisher:
                    ] if isinstance(missions, list) else []
         if len(matches) != 1:
             raise ValueError("Expected one named mission in metadata response")
+        return matches[0]
+
+    @staticmethod
+    def get_mission_guid(metadata):
+        # Scope delivery UIDs to the actual mission, not its name.
         try:
-            return uuid.UUID(str(matches[0]["guid"]))
+            return uuid.UUID(str(metadata["guid"]))
         except (KeyError, ValueError, TypeError) as e:
             raise ValueError("Mission metadata has no valid GUID") from e
+
+    def sync_iconset(self, metadata=None):
+        """Publish the iconset once, confirming membership by resource hash."""
+        if self.iconset_zip is None or self.iconset_confirmed:
+            return
+        if metadata is None:
+            metadata = self.get_mission_metadata()
+        contents = metadata.get("contents")
+        if not isinstance(contents, list):
+            raise ValueError("Mission metadata has no contents list; cannot verify iconset")
+        for item in contents:
+            # TAK Server returns MissionAdd<Resource> records with data.hash.
+            # Accept flat Resource records too for older API variants.
+            if not isinstance(item, dict):
+                continue
+            resource = item.get("data", item)
+            if isinstance(resource, dict) and str(resource.get("hash", "")).lower() == self.iconset_hash:
+                self.iconset_confirmed = True
+                if self.verbose:
+                    print(f"[MISSION] Iconset available: {ICONSET_FILENAME}")
+                return
+        now = time.monotonic()
+        if now - self.iconset_attempted < self.retry_seconds:
+            return
+        self.iconset_attempted = now
+        response = self.session.put(
+            self.url + "/contents/missionpackage",
+            params={"creatorUid": SANTA_UUID}, data=build_iconset_mission_package(self.iconset_zip),
+            headers={**self.mission_headers, "Content-Type": "application/zip"},
+            timeout=10, allow_redirects=False,
+        )
+        self.check_response(response)
+        if self.verbose:
+            print(f"[MISSION] Submitted iconset {ICONSET_FILENAME}; awaiting readback")
 
     def scoped_visits(self, visits):
         for visit in visits:
@@ -1583,6 +1665,7 @@ class MissionPublisher:
         # Guard against callers passing in-progress visits. Even if the
         # previous revision placed one in the mission, don't publish another.
         visits = [v for v in visits if v["complete"]]
+        metadata = None
         if not self.initialized:
             # Check/create at startup, even before takeoff or with no deliveries.
             # Obtain a prior token first so an existing read-only mission works
@@ -1595,12 +1678,19 @@ class MissionPublisher:
                 self.create_mission()
                 response = self.get_cot()
             self.confirm_cots(response)
-            self.mission_guid = self.get_mission_guid()
+            metadata = self.get_mission_metadata()
+            self.mission_guid = self.get_mission_guid(metadata)
             self.initialized = True
             if self.verbose:
                 print(f"[MISSION] Ready: {self.name!r} (GUID: {self.mission_guid})")
         elif any(self.is_pending(v) for v in self.scoped_visits(visits)):
             self.confirm_cots(self.get_cot())
+
+        # An optional resource upload must not stop completed delivery sync.
+        try:
+            self.sync_iconset(metadata)
+        except (requests.RequestException, ValueError, RuntimeError) as e:
+            print(f"[MISSION] Iconset sync failed; will retry: {e}", file=sys.stderr)
 
         scoped = list(self.scoped_visits(visits))
         pending = [v for v in scoped if self.is_pending(v)]
@@ -1644,7 +1734,8 @@ def open_mission_publisher(args, stack):
     else:
         session.cert = (args.certfile, args.keyfile) if args.keyfile else args.certfile
     return MissionPublisher(args.mission_url, args.mission, session, args.verbose,
-                            groups=args.mission_group, icon_mode=args.icon_mode)
+                            groups=args.mission_group, icon_mode=args.icon_mode,
+                            publish_iconset=not args.no_mission_iconset)
 
 # ---------------------------------------------------------------------------
 # CoT builders (kept as your working versions)
@@ -1926,7 +2017,7 @@ def run_once(sender: SenderBase, args, mission=None, state=None):
     return True
 
 
-def prompt_runtime_config(default_icon_mode="base64") -> argparse.Namespace:
+def prompt_runtime_config(default_icon_mode="base64", no_mission_iconset=False) -> argparse.Namespace:
     print("No --mode specified. Configure output:\n")
     print("1) UDP Multicast")
     print("2) TCP (unencrypted)")
@@ -1945,6 +2036,7 @@ def prompt_runtime_config(default_icon_mode="base64") -> argparse.Namespace:
     ns.mission = None
     ns.mission_url = None
     ns.mission_group = None
+    ns.no_mission_iconset = no_mission_iconset
 
     # defaults
     ns.mode = None
@@ -2020,6 +2112,11 @@ def prompt_runtime_config(default_icon_mode="base64") -> argparse.Namespace:
 
     ns.mission = input("TAK mission name (created if missing; blank for live only): ").strip() or None
     if ns.mission:
+        default_share = "n" if no_mission_iconset else "y"
+        share = input(f"Include downloadable iconset in mission? [y/n, default {default_share}]: ").strip().lower() or default_share
+        if share not in ("y", "yes", "n", "no"):
+            raise SystemExit("Select yes or no for the mission iconset")
+        ns.no_mission_iconset = share in ("n", "no")
         group = input("Group for new mission [Santa]: ").strip()
         ns.mission_group = [group] if group else None
         default_url = f"https://{ns.host}:8443" if ns.host else ""
@@ -2142,11 +2239,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--mission", help="TAK mission name for delivery history (created if absent)")
     p.add_argument("--mission-url", help="TAK HTTPS API origin (defaults to https://HOST:8443)")
     p.add_argument("--mission-group", action="append", help="Group for a new mission (repeatable; default: Santa)")
+    p.add_argument("--no-mission-iconset", action="store_true",
+                   help="Do not attach the downloadable Santa iconset ZIP to the mission")
 
     args = p.parse_args()
     args.verbose = (not args.quiet)
     if args.export_iconset is not None:
-        if args.mode or args.mission or args.mission_url or args.mission_group:
+        if args.mode or args.mission or args.mission_url or args.mission_group or args.no_mission_iconset:
             p.error("--export-iconset is a standalone operation")
     elif args.mode:
         validate_config(args)
@@ -2162,7 +2261,7 @@ def main():
         print(f"Exported Santa Tracker iconset: {args.export_iconset}")
         return
     if not args.mode:
-        args = prompt_runtime_config(args.icon_mode)
+        args = prompt_runtime_config(args.icon_mode, args.no_mission_iconset)
 
     sender = build_sender_from_args(args)
 

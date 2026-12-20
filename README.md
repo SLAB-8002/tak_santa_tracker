@@ -70,6 +70,24 @@ import the ZIP without extracting or repacking it. It contains a root
 `iconset.xml` manifest and six PNGs under the `Santa/` group. The iconset
 uses the stable UUID `fda050be-1a73-5029-85f3-6369641e3765`.
 
+When running with `--mission`, the tracker also makes this ZIP available
+as a downloadable mission file, even before takeoff. The separate outer
+mission package stores the intact iconset ZIP as one file; it does not
+publish the individual PNGs or automatically install them on clients.
+Mission subscribers can download the ZIP from the mission's Files
+section and import it using their client's iconset workflow. This is
+enabled in all three icon modes by default; use `--no-mission-iconset`
+to skip publishing the attachment.
+
+- The tracker checks the mission metadata for the ZIP's SHA-256 hash
+  before uploading and confirms membership by the same hash on readback.
+  Restarts and ambiguous responses do not normally add a duplicate file.
+- The file upload uses the existing mission-owner token and permissions.
+  If the upload fails, completed delivery markers continue syncing and
+  the iconset is retried after 30 seconds. Existing files are never deleted.
+- Prefer the bundled ZIP when available; the standalone script can
+  generate it from the embedded artwork if needed.
+
 - WinTAK: import the ZIP in the Iconset Manager.
 - ATAK: import the ZIP using Import Manager.
 - CloudTAK: use Iconsets → ZIP upload.
@@ -264,7 +282,7 @@ You will be asked to choose:
 - Network details (host, port, bind IP, etc.)
 - Playback time offset
 - Icon mode (Base64, installed iconset, or standard TAK symbols)
-- Optional mission name, group for creation, HTTPS API origin and client certificate
+- Optional mission name, downloadable iconset attachment, group for creation, HTTPS API origin and client certificate
 
 This is useful for quick testing or one-off runs.
 
@@ -275,7 +293,7 @@ This is useful for quick testing or one-off runs.
 #### Full usage
 ```bash
 usage: santa_tracker.py [-h] [--interval INTERVAL] [--once] [--quiet] [--icon-mode {base64,iconset,standard}] [--export-iconset ZIP] [--mode {udp-mcast,tcp,tls}] [--bind BIND] [--mcast MCAST] [--iface IFACE] [--port PORT] [--host HOST] [--cafile CAFILE] [--certfile CERTFILE] [--keyfile KEYFILE]
-                        [--insecure] [--p12file P12FILE] [--p12pass P12PASS] [--time_offset TIME_OFFSET] [--mission MISSION] [--mission-url MISSION_URL] [--mission-group MISSION_GROUP]
+                        [--insecure] [--p12file P12FILE] [--p12pass P12PASS] [--time_offset TIME_OFFSET] [--mission MISSION] [--mission-url MISSION_URL] [--mission-group MISSION_GROUP] [--no-mission-iconset]
 
 Google Santa Tracker -> CoT broadcaster (UDP/TCP/TLS)
 
@@ -309,6 +327,8 @@ options:
                         TAK HTTPS API origin (defaults to https://HOST:8443)
   --mission-group MISSION_GROUP
                         Group for a new mission (repeatable; default: Santa)
+  --no-mission-iconset  Do not attach the downloadable Santa iconset ZIP to
+                        the mission
 ```
 
 #### UDP Multicast (typical ATAK LAN setup)
