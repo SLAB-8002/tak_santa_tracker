@@ -1,454 +1,296 @@
 # TAK Santa Tracker (CoT Broadcaster)
 
-![Screenshot_20251223_231428_ATAK](https://github.com/user-attachments/assets/badae6ef-8af0-4ffd-b0a5-5e8a2e9406f2)
+![Santa Tracker in ATAK](https://github.com/user-attachments/assets/badae6ef-8af0-4ffd-b0a5-5e8a2e9406f2)
 
-Broadcast Santa’s position (and next destination) into TAK Server or Multicast to TAK Clients as Cursor-on-Target (CoT).
+Track Santa's flight and deliveries in TAK using Cursor-on-Target (CoT). The tracker reads the public Google Santa Tracker API and sends live updates over UDP multicast, TCP, or TLS (including mutual TLS). Optionally, save completed deliveries and their present counts in a TAK Server Data Sync mission.
 
-This script pulls Santa’s live track + route metadata from a public Santa Tracker API, then emits CoT over:
+## Contents
 
-- **UDP Multicast** (for local TAK clients)
-- **TCP** (unencrypted CoT stream)
-- **TLS** (CoT over TLS; supports client certs for mTLS)
+- [Installation](#installation)
+- [Quick start](#quick-start)
+- [What the tracker sends](#what-the-tracker-sends)
+- [Custom icons and client compatibility](#custom-icons-and-client-compatibility)
+- [Mission delivery history](#mission-delivery-history)
+- [Certificates and TLS](#certificates-and-tls)
+- [Command-line reference](#command-line-reference)
+- [Testing and time offset](#testing-and-time-offset)
+- [Upgrading and troubleshooting](#upgrading-and-troubleshooting)
 
----
+## Installation
 
-## Live stream vs. mission delivery history
+Python 3.10 or newer is recommended. The tracker requires `requests` (2.31 or newer) and, when using PKCS#12 client certificates or CA bundles, `cryptography`.
 
-All emitted CoT event timestamps (`time`, `start`, `stale`) use whole UTC seconds,
-with no fractional seconds. Completed delivery markers use neutral ground
-CoT type `a-n-G`; existing confirmed mission history is not rewritten.
+```bash
+git clone https://github.com/SLAB-8002/tak_santa_tracker.git
+cd tak_santa_tracker
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install "requests>=2.31" cryptography
+```
 
-The live CoT stream (UDP multicast, TCP, or TLS) contains only:
+On Windows PowerShell, activate the virtual environment with `.\.venv\Scripts\Activate.ps1`.
+
+Internet access to the Santa Tracker API is required, even when using a time offset for testing. The route and present counts come from that API; availability and data are dependent on the upstream service.
+
+## Quick start
+
+### Interactive setup
+
+Run without a mode to configure the output, interval, icons, playback offset, certificates, and optional mission through prompts:
+
+```bash
+python santa_tracker.py
+```
+
+Passwords entered through the interactive certificate prompts are not echoed.
+
+### UDP multicast (local TAK clients)
+
+```bash
+python santa_tracker.py --mode udp-mcast --mcast 239.2.3.1 --port 6969 --interval 10
+```
+
+Use `--iface` and/or `--bind` to select a local IPv4 interface or bind address if necessary.
+
+### TCP (unencrypted CoT stream)
+
+```bash
+python santa_tracker.py --mode tcp --host tak.example.com --port 8087 --interval 10
+```
+
+Replace the example host and port with the configured TAK Server CoT input. TCP alone does not encrypt or authenticate the live stream.
+
+### TLS (encrypted CoT stream with a client certificate)
+
+```bash
+python santa_tracker.py --mode tls --host tak.example.com --port 8089 \
+  --cafile certs/ca.pem \
+  --p12file certs/tracker.p12 --p12pass 'CLIENT_PASSWORD' \
+  --interval 10
+```
+
+The CA can be a PEM or PKCS#12 trust bundle; if the server certificate is trusted by the default trust store, omit the CA options. See [Certificates and TLS](#certificates-and-tls) for the PEM client identity and PKCS#12 CA examples.
+
+### TAK Server with mission delivery history
+
+For a mix of ATAK, WinTAK and CloudTAK clients, try the installed iconset:
+
+```bash
+python santa_tracker.py --mode tcp --host tak.example.com --port 8087 \
+  --mission "Santa Tracker 2026" --mission-group Santa \
+  --mission-url https://tak.example.com:8443 \
+  --cafile certs/ca.pem \
+  --p12file certs/tracker.p12 --p12pass 'CLIENT_PASSWORD' \
+  --icon-mode iconset --interval 10
+```
+
+This sends only live CoT to the TCP input and writes completed deliveries through the separate HTTPS Missions API. The iconset ZIP is made available as a mission attachment for subscribers to import. You can also use UDP multicast or TLS for the live stream with the same mission options.
+
+For live-only tracking, omit all mission arguments. With no mission, no historical delivery markers are transmitted.
+
+## What the tracker sends
+
+### Live CoT stream
 
 | Object | CoT type | UID |
 | --- | --- | --- |
 | Santa's current position | `a-n-A-C` | `SANTA` |
 | Next destination or current delivery stop | `a-u-G` | `SANTA-NEXT` |
-| Range & Bearing to the next destination | `u-rb-a` | `SANTA-RB` |
+| Range & Bearing (R&B) to the next destination | `u-rb-a` | `SANTA-RB` |
 
-The destination pin and R&B use fixed UIDs, so a destination change
-moves the existing objects rather than leaving a trail of markers. The
-destination pin is red during flight. At arrival it turns yellow and
-stays at the current location until departure; the zero-length R&B
-is removed. On departure the red pin moves to the next destination
-and the R&B is restored. Their stale times are short and refreshed
-by each update. Before takeoff, at
-the final destination, and on Ctrl+C, the next marker and arrow are
-force-deleted. Santa's live remarks show the next destination or flight
-status but no present counts.
+The tracker reuses these three live UIDs rather than leaving a trail of live markers.
 
-While flying, Santa uses four coordinated embedded 64x64 transparent PNG
-pixel-art sleigh sprites designed to match the chimney sprite. The icon
-faces north, east, south or west according
-to the bearing from Santa to the next destination; the south-facing
-sprite is used when no bearing is available, including before takeoff.
-During a delivery, the live `SANTA` icon becomes the embedded 48x48
-transparent Santa-and-chimney PNG and its remarks say Delivering toys.
-At departure the same live UID switches back to the directional sleigh.
-By default icons are transmitted in the CoT `usericon` detail using a
-URL-safe `base64://` path. No image files or installed icon set are
-needed in this mode.
-Santa's live CoT declares `<__group role="Santa Claus" name="Red"/>`
-so clients without custom icon support can use the Red team marker.
-No explicit `color` tint is sent. Some clients may nevertheless use
-the team color or symbol instead of the custom sprite; append
-`--no-santa-team` to omit the team detail and restore the previous
-untinted behavior. The destination pin and mission deliveries do not
-carry Santa's team metadata.
+- **Before takeoff:** Santa is at the starting location with a countdown; no next-destination pin or R&B line.
+- **In flight:** Santa's directional sleigh sprite faces the next stop; a red destination pin and R&B line show the route to it.
+- **Arriving and delivering:** The same live Santa UID changes to the chimney-delivery sprite. The destination pin turns yellow and remains at the current stop. The zero-length R&B line is removed.
+- **Departing:** The directional sleigh returns, the destination pin moves to the next stop and turns red, and R&B resumes. Only then is the completed delivery published to the mission, if enabled.
+- **After the flight:** Santa remains at the final location; the next-destination pin and R&B are removed.
 
-### Icon compatibility modes
+Live Santa remarks show the next destination or flight status, not the historical present counts. On Ctrl+C the tracker attempts to force-delete the live next-destination pin and R&B; the live Santa marker expires normally. Mission history is left intact.
 
-Choose `--icon-mode` for both the live Santa marker and completed mission
-delivery markers. The red/yellow destination pin, R&B, UIDs, and delivery
-timing are identical in every mode.
+All emitted CoT `time`, `start` and `stale` attributes use whole UTC seconds (e.g. `2026-12-24T10:00:00Z`). Internal route calculations retain millisecond precision.
 
-| Mode | Live Santa | Completed deliveries | Client setup |
+### Completed delivery markers (mission only)
+
+Completed stops use neutral ground CoT type `a-n-G` and deterministic, mission-scoped `SANTA-VISIT-...` UIDs. Each marker has the city/region and location from the route, with remarks including:
+
+- **Status:** Delivery Complete
+- Presents delivered at that stop (difference between consecutive cumulative counts)
+- Total presents delivered
+- Arrival and departure in UTC
+
+Arrival and departure times come from the route schedule, including the ground dwell time. Takeoff/launch and landing endpoints do not produce delivery markers. A stop is completed at its scheduled departure, not arrival.
+
+## Custom icons and client compatibility
+
+The artwork includes four 64×64 transparent directional sleigh PNGs, a 48×48 Santa-and-chimney PNG, and a 32×32 present PNG.
+
+| `--icon-mode` | Live Santa | Completed deliveries | Setup |
 | --- | --- | --- | --- |
-| `base64` (default) | Embedded directional and chimney PNGs | Embedded present PNG | None |
-| `iconset` | References the installed Santa Tracker iconset | References the installed present PNG | Import the ZIP into each client |
-| `standard` | Native CoT symbol (no custom icon) | Stock green marker | None |
+| `base64` (default) | PNG embedded in CoT | Embedded present | None |
+| `iconset` | Reference to installed sleigh/chimney icon | Reference to installed present | Import iconset ZIP |
+| `standard` | Native CoT symbol | Stock green marker | None |
 
-Clients without embedded Base64 support (observed in WinTAK and CloudTAK)
-can try the installed iconset or standard mode. The same CoT is sent to
-all clients; the tracker cannot automatically detect their rendering
-capabilities. An iconset reference may also fail to display on a client
-that has not imported the iconset.
+All modes preserve the destination pins, R&B, timing, UIDs, and mission behavior. The same CoT is sent to every client; the tracker cannot automatically choose a mode for each client.
 
-Download [santa-tracker-icons.zip](iconsets/santa-tracker-icons.zip) and
-import the ZIP without extracting or repacking it. It contains a root
-`iconset.xml` manifest and six PNGs under the `Santa/` group. The iconset
-uses the stable UUID `fda050be-1a73-5029-85f3-6369641e3765`.
+During development, embedded Base64 icons rendered in ATAK and TAKX, but not as custom images in WinTAK or CloudTAK. Installed iconsets worked in ATAK, WinTAK and CloudTAK; TAKX did not display the custom iconset in those tests. Client version, installation state and rendering precedence may affect the result. Verify with your own clients. Use `standard` if custom artwork is not important or cannot be rendered reliably.
 
-When running with `--mission`, the tracker also makes this ZIP available
-as a downloadable mission file, even before takeoff. The separate outer
-mission package stores the intact iconset ZIP as one file; it does not
-publish the individual PNGs or automatically install them on clients.
-Mission subscribers can download the ZIP from the mission's Files
-section and import it using their client's iconset workflow. This is
-enabled in all icon modes by default; use `--no-mission-iconset`
-to skip publishing the attachment.
+The old experimental hybrid (two `usericon` entries in one CoT event) has been removed; CloudTAK rejected those events. Select one of the three supported modes.
 
-- The tracker checks the mission metadata for the ZIP's SHA-256 hash
-  before uploading and confirms membership by the same hash on readback.
-  Restarts and ambiguous responses do not normally add a duplicate file.
-- The file upload uses the existing mission-owner token and permissions.
-  If the upload fails, completed delivery markers continue syncing and
-  the iconset is retried after 30 seconds. Existing files are never deleted.
-- Prefer the bundled ZIP when available; the standalone script can
-  generate it from the embedded artwork if needed.
+Santa belongs to the Red team by default via `<__group role="Santa Claus" name="Red"/>`. This gives clients that cannot use the custom art a team symbol to display, if supported. No explicit color tint is applied to Santa, but some clients may still prioritize the team symbol or tint the artwork. Use `--no-santa-team` to omit that detail. Destination and delivered-present markers are not assigned to Santa's team.
 
-- WinTAK: import the ZIP in the Iconset Manager.
-- ATAK: import the ZIP using Import Manager.
-- CloudTAK: use Iconsets → ZIP upload.
-- TAKX: try its iconset import workflow if available.
+### Install the iconset
 
-Then append `--icon-mode iconset` to your usual tracker command.
-If a client retains an older icon for the live Santa UID, remove the
-stale map item locally or let it expire before retesting. Use a fresh
-mission name when switching modes during tests: existing confirmed
-delivery markers are not rewritten just to change their appearance.
-Actual rendering of the installed iconset needs client validation.
+1. Download [santa-tracker-icons.zip](iconsets/santa-tracker-icons.zip) from this repository or from the mission Files section.
+2. Import the ZIP **without extracting or repacking it**, using the client's iconset workflow (e.g. ATAK Import Manager, WinTAK Iconset Manager, CloudTAK Iconsets).
+3. Run the tracker with `--icon-mode iconset`.
 
-To generate a fresh copy of the iconset from the embedded artwork:
+The ZIP includes `iconset.xml` at its root and six PNGs in the `Santa/` group, with stable UUID `fda050be-1a73-5029-85f3-6369641e3765`.
+
+To export the same iconset from the standalone script:
 
 ```bash
-python3 santa_tracker.py --export-iconset santa-tracker-icons.zip
+python santa_tracker.py --export-iconset santa-tracker-icons.zip
 ```
 
-Exporting does not start the live broadcaster or contact TAK Server.
+Export mode does not start broadcasting or contact TAK Server.
 
-### Optional mission history
+## Mission delivery history
 
-Set `--mission` to the desired TAK Server mission name. The tracker
-checks for the mission at startup, even before takeoff. If the mission
-is missing (HTTP 404 or 410), it creates it using
-`PUT /Marti/api/missions/{name}` and verifies it by reading the mission
-CoT feed. An existing mission is reused without sending a creation
-request. A permission error or other failed lookup is not treated as
-proof that a mission is missing. Use one tracker instance to initialize
-a given mission; TAK Server versions may treat a concurrent creation
-request as a metadata update.
+### Creation and access
 
-New missions are created in the `Santa` group by default, with
-read-only subscribers; the creator has the owner subscription. Specify
-`--mission-group GROUP` to select another group (repeat the flag for
-multiple groups). This group option is used only at creation, and the
-client certificate must be authorized for the requested group(s) and
-mission creation. The tracker uses the owner token returned by the
-server and recovers an existing subscription token using the same
-client certificate and `SANTA` UID after restart.
+- `--mission NAME` enables history and identifies the destination mission. At initialization, including before takeoff, the tracker checks the mission and creates it if missing. An existing mission is reused; a permission or authentication failure does not trigger creation.
+- `--mission-group GROUP` specifies a group to use when creating a mission (default: `Santa`; repeat the option for multiple groups). Existing mission groups are not modified. The tracker's certificate must have the required group membership and mission creation/write permissions.
+- New missions are created with read-only subscriber access. The creator uses the owner subscription token; the tracker attempts to recover its subscription using the same client certificate and `SANTA` UID on restart.
+- `--mission-url` is the TAK HTTPS API origin, normally port 8443. It defaults to `https://HOST:8443` for TCP/TLS and must be supplied for UDP multicast. Do not include the `/Marti/api` suffix. Use a hostname matching the server's HTTPS certificate.
+- A client certificate (`--p12file` or `--certfile` / `--keyfile`) is required for mission access, even with an unencrypted TCP or multicast live stream.
 
-Completed delivery stops are published exclusively to that mission, even
-when the live stream uses multicast or unencrypted TCP. Arrival and
-in-progress delivery markers stay exclusively on the live CoT stream;
-the mission receives nothing for the current stop until departure.
-At departure the tracker publishes a red-and-gold present icon
-(an embedded 32x32 transparent PNG) with
-`Status: Delivery Complete` and:
+Use **one tracker instance per mission** and a fresh mission for each year's flight or independent test. Subscribe to the mission in the TAK client's Data Sync interface to view the delivery history.
 
-- City/region and position from the route;
-- Presents delivered at that stop (this stop's cumulative total minus the
-  previous stop's total);
-- Cumulative number of presents delivered;
-- Arrival and departure times in UTC.
+### Backfill and persistence
 
-A delivery is complete at the scheduled departure time, not at arrival.
-The route's original ground time is preserved, and historical route
-schedules are shifted to the current takeoff just as for the live
-position. Launch and landing are not delivery stops. The same effective
-API clock, including `--time_offset`, drives both paths.
+On startup the tracker reads the mission's GUID and existing CoT items, then backfills missing completed stops based on the same effective clock used by the live position. Stable UIDs are scoped to the actual mission GUID, flight and stop so the same route can be used in separate test missions without cross-mission UID collisions.
 
-The tracker reads existing mission CoTs using
-`GET /Marti/api/missions/{name}/cot`, then uploads a ZIP of only missing
-or not-yet-completed delivery CoTs using
-`PUT /Marti/api/missions/{name}/contents/missionpackage?creatorUid=SANTA`.
-TAK Server routes the package's CoTs into the mission. Visit UIDs are
-deterministic for the mission's server-assigned GUID, flight, and stop,
-and distinct from the live UIDs. TAK Server enables strict mission UID
-membership by default, so reusing the same delivery UID across separate
-missions can cause the server to reject the item even after accepting
-the ZIP. The tracker reads the mission GUID during initialization to
-prevent this collision. Restarting midway through the flight backfills
-missing completed stops without creating duplicate markers. Legacy
-global UIDs already present in the selected mission are
-kept; missing stops use the new mission-scoped UIDs.
-The tracker checks the marker's delivery status as well as its UID on
-readback, so an existing arrival marker never suppresses the departure
-update. Arrival markers left by an earlier tracker revision are
-completed using their existing UID when Santa departs; use a fresh
-mission for a clean completed-only history. No existing markers are
-deleted by the tracker. The console reports how many expected delivery markers and
-completed stops have been read back, rather than treating an HTTP success
-as confirmation. Unconfirmed writes are retried after 30 seconds, independently
-for each stage. Previously completed markers are recognized and retained,
-including if playback is moved backwards. Existing green pins from a
-previous revision are not rewritten just to change their appearance.
+Completed markers go directly to the mission, not to the general live CoT sender. The tracker reads back the CoTs to confirm both membership and delivery completion. An accepted upload alone is not proof of delivery; the console reports confirmed and pending items and retries unconfirmed writes after 30 seconds. Mission errors are logged without broadcasting the history on the live stream as a fallback.
 
-If the mission API fails, the tracker logs a warning and retries without
-broadcasting historical markers over the live connection. Omitting
-`--mission` runs live-only; delivery history is not sent anywhere. The
-tracker creates a missing mission at initialization, but never deletes or clears a mission. If a mission is removed while the tracker is running, restart with the desired mission name.
+Existing completed markers are retained, even if playback is moved backwards or the selected icon mode/type changes. A legacy in-progress marker, if already in the selected mission, is completed using its existing UID when Santa departs. No mission or historical markers are automatically deleted.
 
-See the [TAK Server API](https://docs.tak.gov/api/takserver) for the
-mission endpoints.
+### Iconset attachment
 
----
+With mission history enabled, the tracker also publishes the intact iconset ZIP as one downloadable mission file, including before takeoff. This is available in all icon modes; use `--no-mission-iconset` to skip the attachment. The bundled ZIP is preferred for a stable hash across hosts; the standalone script can generate it from its embedded artwork.
 
-## Requirements
+The file is wrapped in an outer mission package. Clients download and import the inner ZIP; publishing it to the mission **does not install it automatically**. The tracker checks the mission resource SHA-256 hash before uploading and confirms it on readback. If the upload fails, the tracker retries independently of delivery marker synchronization. Existing mission files are not deleted.
 
-- Python **3.10+** recommended (annotations are deferred for compatibility with older Python versions)
-  - Packages:
-    - `requests` >= 2.31.0
-    - `cryptography` (when using PKCS#12 credentials)
+### TAK Server endpoints
 
-Install:
+For maintainers and debugging, the tracker uses the [TAK Server Missions API](https://docs.tak.gov/api/takserver), including:
+
+- `PUT /Marti/api/missions/{name}` to create a missing mission.
+- `GET /Marti/api/missions/{name}` for metadata and the mission GUID.
+- `GET /Marti/api/missions/{name}/cot` for CoT readback.
+- `PUT /Marti/api/missions/{name}/contents/missionpackage?creatorUid=SANTA` for completed marker packages and the iconset attachment.
+
+## Certificates and TLS
+
+The optional CA trust bundle validates the **server** certificate. The client identity authenticates the **tracker** to the server. They are independent and may have different passwords.
+
+### CA (server trust)
+
+| CA format | Options |
+| --- | --- |
+| PEM trust bundle | `--cafile certs/ca.pem` |
+| PKCS#12 (.p12/.pfx) | `--cafile certs/truststore.p12 --capass 'CA_PASSWORD'` |
+| Default trust store | Omit `--cafile` and `--capass` |
+| Explicitly disable verification (isolated testing only) | `--insecure` |
+
+`-capass` is also accepted. A PKCS#12 CA trust bundle can contain certificates only; no private key is needed or exported. The tracker converts certificates to a temporary PEM bundle and cleans up on exit.
+
+With no CA file, the TLS sender uses its default certificate trust and hostname verification; the HTTPS session uses Requests' default trust configuration. For backward compatibility, the live TLS stream with an **explicit private CA** verifies the chain but does not enforce hostname matching. The HTTPS mission connection verifies both chain and hostname unless `--insecure` is selected. Avoid disabling verification on real deployments.
+
+### Client identity
+
+Use one of these methods when the server requires client authentication:
+
+| Identity format | Options |
+| --- | --- |
+| PKCS#12 (.p12/.pfx) | `--p12file certs/tracker.p12 --p12pass 'CLIENT_PASSWORD'` |
+| PEM | `--certfile certs/tracker.pem --keyfile certs/tracker.key` |
+
+A CA password is not a client certificate password. TLS and HTTPS mission connections share the configured CA and client identity. The tracker extracts the PKCS#12 client certificate and key to temporary private PEM files for the libraries to use, then removes them when finished. Avoid putting real credentials in the repository or documentation. Command-line passwords may be exposed to shell history and local process inspection; interactive setup is an alternative.
+
+Example with a PKCS#12 CA and a separate PKCS#12 client certificate:
 
 ```bash
-python3 -m pip install requests cryptography
+python santa_tracker.py --mode tls --host tak.example.com --port 8089 \
+  --cafile certs/truststore.p12 --capass 'CA_PASSWORD' \
+  --p12file certs/tracker.p12 --p12pass 'CLIENT_PASSWORD' \
+  --mission "Santa Tracker 2026" --mission-group Santa \
+  --mission-url https://tak.example.com:8443 --icon-mode iconset --interval 10
 ```
 
-## Quick start
+For a PEM identity, replace the two client PKCS#12 arguments with `--certfile certs/tracker.pem --keyfile certs/tracker.key`.
 
-### UDP Multicast (typical ATAK LAN)
-```bash
-python3 santa_tracker.py --mode udp-mcast --mcast 239.2.3.1 --port 6969 --interval 10
-```
+## Command-line reference
 
-### TCP (unencrypted CoT stream to TAK Server)
-```bash
-python3 santa_tracker.py --mode tcp --host {takserver ip or hostname} --port 8087 --interval 10
-```
+Use `python santa_tracker.py --help` to see the current usage.
 
-### TLS (mTLS) using a PKCS#12 client cert (.p12/.pfx)
+| Option | Purpose / default |
+| --- | --- |
+| `--mode {udp-mcast,tcp,tls}` | Select the live stream; omit for interactive setup. |
+| `--host HOST` | TAK input hostname/IP; required for TCP/TLS. |
+| `--port PORT` | Live input port (default 6969); specify your server's actual input port. |
+| `--mcast ADDRESS` | Multicast address (default 239.2.3.1). |
+| `--iface IP` | Multicast interface (default 0.0.0.0). |
+| `--bind IP` | Optional local bind address. |
+| `--interval SECONDS` | Update interval (default 10). |
+| `--once` | Run one iteration and exit; does not wait for a later mission write confirmation. |
+| `--quiet` | Reduce console output. |
+| `--icon-mode {base64,iconset,standard}` | Icon mode (default Base64). |
+| `--no-santa-team` | Omit Red team metadata on Santa. |
+| `--export-iconset ZIP` | Export iconset archive and exit; standalone operation. |
+| `--cafile FILE` | PEM or PKCS#12 CA trust bundle; omit for default trust. |
+| `--capass PASSWORD`, `-capass PASSWORD` | Optional PKCS#12 CA password. |
+| `--certfile FILE` | PEM client certificate. |
+| `--keyfile FILE` | PEM client private key (requires `--certfile`). |
+| `--p12file FILE` | PKCS#12 client identity. |
+| `--p12pass PASSWORD` | Optional PKCS#12 client password. |
+| `--insecure` | Disable server verification for isolated testing only. |
+| `--mission NAME` | Enable mission delivery history; create if missing. |
+| `--mission-url URL` | HTTPS API origin (default https://HOST:8443 for TCP/TLS). |
+| `--mission-group GROUP` | Group(s) for mission creation (default Santa; repeatable). |
+| `--no-mission-iconset` | Do not attach the downloadable iconset to the mission. |
+| `--time_offset SECONDS` | Offset the API clock (default 0; positive advances, negative delays). |
 
-If the server certificate is trusted by the default trust store, no CA file is needed.
-```bash
-python3 santa_tracker.py --mode tls --host {takserver ip or hostname} --port 8089 \
-  --p12file /path/to/client.p12 --p12pass 'cert_password' \
-  --interval 10
-```
+## Testing and time offset
 
-### TAK Server with mission delivery history
+For live Christmas tracking, leave `--time_offset` at 0 unless you need to compensate for a small observed difference relative to Google's display. For testing, use a positive offset to advance the API clock into the flight. The required offset depends on the current API time and scheduled takeoff, and testing still depends on the API returning a usable route.
 
-Choose a unique mission name (e.g. `Santa Tracker 2026`). The tracker will
-create it on the first successful mission API check if it is absent.
-Give the tracker identity permission to create missions in the `Santa`
-group (or the group specified by `--mission-group`). For an existing
-mission, the identity must have read and write permission. Use a new
-mission for each flight or test so old history remains separate.
+Always use a **different test mission** and avoid two tracker instances with the shared live UIDs on the same TAK network. A test run may backfill many completed delivery markers; restarting with a different offset does not remove previously published markers.
 
-The CoT and HTTPS connections have independent ports:
+Suggested verification on your TAK server:
 
-```bash
-python3 santa_tracker.py --mode tls --host tak.example.com --port 8089 \
-  --cafile /path/to/ca.pem \
-  --p12file /path/to/client.p12 --p12pass 'cert_password' \
-  --mission 'Santa Tracker 2026' --mission-group Santa \
-  --mission-url https://tak.example.com:8443 --interval 10
-```
+1. Start a new test mission before takeoff; confirm the mission and downloadable iconset appear.
+2. Subscribe one client to the mission and leave another unsubscribed; both should see Santa and the live destination/R&B during flight.
+3. At a stop, verify the chimney sprite, yellow pin, and removal of R&B. No delivered-present marker for the current stop should be published yet.
+4. On departure, verify the sleigh, red next-destination pin, R&B, and a completed `a-n-G` marker in the mission with its final present counts.
+5. Check the feed on an additional or freshly subscribed client; all prior mission delivery markers should be available for download.
+6. Restart during a stop or in flight; missing completed deliveries should be backfilled without duplicates. Confirm the console's readback counts.
+7. Try the desired icon mode and certificate configuration on your actual clients and server.
 
-For an existing unencrypted TCP feed, retain its configured stream port
-and use the same mission options and client certificate for the HTTPS
-API:
-
-```bash
-python3 santa_tracker.py --mode tcp --host tak.example.com --port 8087 \
-  --cafile /path/to/ca.pem \
-  --certfile /path/to/client.pem --keyfile /path/to/client.key \
-  --mission 'Santa Tracker 2026' --mission-group Santa --mission-url https://tak.example.com:8443
-```
-
-Use a mission API hostname matching the server's HTTPS certificate.
-`--mission-url` defaults to `https://HOST:8443` for TCP/TLS and is
-required for UDP multicast. It is an HTTPS origin, without the
-`/Marti/api` suffix. The API verifies the server using the supplied
-CA PEM, PKCS#12 trust bundle, or default trust when no file is provided.
-Do not use `--insecure` outside isolated testing.
-
-Before upgrading a running older version, stop it. Existing raw city-ID
-markers from that version may still be on clients; remove them manually
-or let them expire. The new version does not issue broad deletes for old
-city IDs, which might belong to unrelated objects.
-
-## Usage
-
-The script can be run either **interactively** (guided prompts) or fully via **command-line arguments**.  
-It broadcasts Cursor-on-Target (CoT) messages continuously at a configurable interval.
-
----
-
-### Interactive mode (guided setup)
-
-If no `--mode` is specified, the script will prompt you for output settings:
+Automated tests (no live TAK Server required):
 
 ```bash
-python3 santa_tracker.py
+python -m unittest -v test_santa_tracker
 ```
 
-You will be asked to choose:
-- Output mode:
-  - UDP Multicast
-  - TCP (unencrypted)
-  - TLS (encrypted)
-- Update interval (seconds)
-- Network details (host, port, bind IP, etc.)
-- Playback time offset
-- Icon mode (Base64, installed iconset, or standard TAK symbols)
-- Assign Santa to the Red team (enabled by default)
-- Optional mission name, downloadable iconset attachment, group for creation, HTTPS API origin and client certificate
+The tests cover synthetic route timing, arrival/departure behavior, counts, mission creation/owner-token recovery, GUID-scoped UIDs, restart backfill and retries, iconset packaging and mission attachment, icon encoding and selection, live CoT isolation, second-resolution timestamps, neutral delivery types, CA bundle conversion, TLS trust options and temporary-file cleanup. Client rendering and live server compatibility require separate integration testing.
 
-This is useful for quick testing or one-off runs.
+## Upgrading and troubleshooting
 
-### Command-line mode (recommended)
-
-**Command-line usage is preferred for repeatable setups, scripts, or services.**
-
-#### Full usage
-```bash
-usage: santa_tracker.py [-h] [--interval INTERVAL] [--once] [--quiet] [--icon-mode {base64,iconset,standard}] [--no-santa-team] [--export-iconset ZIP] [--mode {udp-mcast,tcp,tls}] [--bind BIND] [--mcast MCAST] [--iface IFACE] [--port PORT] [--host HOST] [--cafile CAFILE] [--capass CAPASS] [--certfile CERTFILE] [--keyfile KEYFILE]
-                        [--insecure] [--p12file P12FILE] [--p12pass P12PASS] [--time_offset TIME_OFFSET] [--mission MISSION] [--mission-url MISSION_URL] [--mission-group MISSION_GROUP] [--no-mission-iconset]
-
-Google Santa Tracker -> CoT broadcaster (UDP/TCP/TLS)
-
-options:
-  -h, --help            show this help message and exit
-  --interval INTERVAL   Update interval in seconds (default: 10)
-  --once                Run one iteration and exit
-  --quiet               Less console output
-  --icon-mode {base64,iconset,standard}
-                        Icon rendering: embedded Base64 (default), installed
-                        iconset, or stock TAK symbols
-  --no-santa-team       Omit Santa's Red team metadata if it overrides or
-                        tints custom sprites
-  --export-iconset ZIP  Export the Santa Tracker iconset ZIP and exit without
-                        broadcasting
-  --mode {udp-mcast,tcp,tls}
-                        Output mode
-  --bind BIND           Local bind IP (optional)
-  --mcast MCAST         Multicast IP (default: 239.2.3.1)
-  --iface IFACE         Multicast interface IP (default: 0.0.0.0)
-  --port PORT           Port (default: 6969)
-  --host HOST           Host for TCP/TLS
-  --cafile CAFILE       CA trust bundle (PEM or PKCS#12 .p12/.pfx); omit for default trust
-  --capass CAPASS, -capass CAPASS
-                        Password for a PKCS#12 CA bundle (optional)
-  --certfile CERTFILE   Client certificate file for mTLS
-  --keyfile KEYFILE     Client private key file for mTLS
-  --insecure            Disable TLS verification (testing only)
-  --p12file P12FILE     Client certificate bundle (PKCS#12 .p12/.pfx) for mTLS
-  --p12pass P12PASS     Password for --p12file (optional)
-  --time_offset TIME_OFFSET 
-                        Time offset in seconds applied to current time (negative delays Santa)
-  --mission MISSION     TAK mission name for delivery history (created if absent)
-  --mission-url MISSION_URL
-                        TAK HTTPS API origin (defaults to https://HOST:8443)
-  --mission-group MISSION_GROUP
-                        Group for a new mission (repeatable; default: Santa)
-  --no-mission-iconset  Do not attach the downloadable Santa iconset ZIP to
-                        the mission
-```
-
-#### UDP Multicast (typical ATAK LAN setup)
-```bash
-python3 santa_tracker.py \
-  --mode udp-mcast \
-  --mcast 239.2.3.1 \
-  --port 6969 \
-  --interval 10
-```
-
-#### Optional interface and bind control:
-```bash
-python3 santa_tracker.py \
-  --mode udp-mcast \
-  --iface 192.168.1.10 \
-  --bind 192.168.1.10 \
-  --interval 10
-```
-
-#### TCP (unencrypted CoT stream)
-```bash
-python3 santa_tracker.py \
-  --mode tcp \
-  --host {takserver ip or hostname} \
-  --port 8087 \
-  --interval 10
-```
-
-#### Mutual TLS (client certificate authentication):
-##### TLS with PKCS#12 (.p12 / .pfx) client certificate
-```bash
-python3 santa_tracker.py \
-  --mode tls \
-  --host {takserver ip or hostname} \
-  --port 8089 \
-  --cafile /path/to/ca.pem \
-  --p12file /path/to/client.p12 \
-  --p12pass your_password \
-  --interval 10
-```
-
-##### TLS with PEM certificates
-```bash
-python3 santa_tracker.py \
-  --mode tls \
-  --host {takserver ip or hostname} \
-  --port 8089 \
-  --cafile /path/to/ca.pem \
-  --certfile /path/to/client.pem \
-  --keyfile /path/to/client.key \
-  --interval 10
-```
-
-##### CA trust options (TLS stream and HTTPS mission API)
-
-- PEM trust bundle: `--cafile /path/to/ca.pem`.
-- PKCS#12 trust bundle: `--cafile /path/to/truststore.p12 --capass 'ca_password'`
-  (also accepts `-capass`, and `.pfx` bundles).
-- No CA file: omit `--cafile` and `--capass` to use the default trust store.
-- Explicitly disable verification for isolated testing only: `--insecure`.
-  This applies to both encrypted CoT and mission HTTPS connections.
-
-A CA trust bundle is separate from the client identity (`--p12file` and
-`--p12pass`, or PEM certificate/key). PKCS#12 trust bundles may contain
-only certificates; the tracker extracts certificates into a temporary PEM
-without exporting any private keys. Temporary files are removed automatically.
-
-For example:
-
-```bash
-python3 santa_tracker.py --mode tls --host tak.example.com --port 8089 \
-  --cafile /path/to/truststore.p12 --capass 'ca_password' \
-  --p12file /path/to/client.p12 --p12pass 'client_password' \
-  --mission 'Santa Tracker 2026' --mission-group Santa \
-  --mission-url https://tak.example.com:8443 --icon-mode iconset
-```
-
-The TLS stream retains the existing private-CA behavior of validating
-the certificate chain without enforcing hostname matching when an explicit
-CA is provided. With no CA file, TLS verifies the hostname and certificate
-using the default trust store. Mission HTTPS verifies the hostname and
-certificate with either trust configuration. Use matching hostnames where possible.
-
-## Time offset
-
-In testing I was seeing a consistent difference of about 40 seconds between Google's reported location and what the script was showing. The `time_offset` argument gives the user a way to tweak this if needed. A `time_offset` of about `-40` seems to work well for me.
-## Verbosity
-
-Default output is verbose. To reduce console output:
-```bash
-python3 santa_tracker.py --mode udp-mcast --quiet
-```
-## Graceful shutdown
-
-Press Ctrl+C to stop the script.
-
-On Ctrl+C, the tracker force-deletes the next destination marker and R&B arrow. The historical mission markers remain untouched. With `--once`, live markers are left to expire normally, and a submitted mission write is confirmed on a later run. A single-run API error returns a nonzero exit code.
-
-## Testing
-
-```bash
-python3 -m unittest -v test_santa_tracker
-```
-
-The tests use synthetic route data and mocked TAK Server responses to exercise arrival/departure timing, per-stop counts, mission creation, owner-token recovery, mission ZIP payloads, mission-scoped UIDs, partial readback, restart backfill, retries, embedded icon encoding/direction and live CoT isolation. To validate on a real server, subscribe one TAK client to a test mission and leave a second client unsubscribed. Both should see the same live Santa, destination pin and R&B. At an unvisited stop, verify that Santa becomes the chimney sprite, the destination pin remains yellow at the stop, and the R&B disappears. Neither client should receive a mission item for this stop until departure. At departure verify the original live Santa UID restores a directional sleigh, the red pin moves to the next destination, the R&B returns, and only mission subscribers receive the completed present marker with final counts. Restart during a stop and verify that no incomplete delivery marker is uploaded, followed by exactly one completed marker on departure. Repeat the same mid-flight test in another mission; verify all expected completed markers are confirmed by readback. Confirm custom icon rendering in your TAK clients before relying on it.
+- **Updating an existing checkout:** Stop the old tracker first, switch to the main branch, and update using `git pull --ff-only`. Run the updated script with the appropriate icon mode and certificate options. Remove any obsolete `--icon-mode hybrid` or `--hybrid-order` arguments.
+- **Testing a different icon mode:** Use a fresh mission, and let stale live markers expire or remove them locally if the client caches the old artwork. Previously completed mission markers are not rewritten.
+- **No custom icons:** Verify the client supports the selected mode. Download/import the iconset when using iconset mode. Try `--no-santa-team` if the team symbol or tint overrides the artwork, or `--icon-mode standard` to use native/stock symbols.
+- **No historical deliveries:** Verify the mission name, certificate permissions, group membership and API URL. Subscribe to the mission and download/sync the feed in the client. Inspect the console's readback progress rather than relying on an upload success message.
+- **TLS verification error:** Verify certificate validity, trust bundle and passwords. When using default trust, the server must be trusted and have a matching name. Omission of a CA no longer disables verification on the live TLS stream.
+- **Mission removed while running:** Restart the tracker with the desired mission name. It never clears or deletes a mission automatically.
+- **Old markers remain after upgrading:** Older releases broadcast historical stops as live CoT. Remove those old markers locally or let them expire; this version does not issue broad deletes for old city IDs.
