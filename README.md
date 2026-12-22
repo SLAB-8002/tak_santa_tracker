@@ -120,7 +120,7 @@ Arrival and departure times come from the route schedule, including the ground d
 
 ## Custom icons and client compatibility
 
-The artwork includes four 64×64 transparent directional sleigh PNGs, a 48×48 Santa-and-chimney PNG, and a 32×32 present PNG.
+The original embedded artwork includes four 64×64 transparent directional sleigh PNGs, a 48×48 Santa-and-chimney PNG, and a 32×32 present PNG. The originals remain unchanged in the script. Both custom icon modes use centered 32×32 render copies to accommodate clients that anchor user icons at the center of a 32×32 canvas. The original present already fits that canvas and remains unchanged.
 
 | `--icon-mode` | Live Santa | Completed deliveries | Setup |
 | --- | --- | --- | --- |
@@ -163,6 +163,8 @@ Santa belongs to the Red team by default via `<__group role="Santa Claus" name="
 1. Download [santa-tracker-icons.zip](iconsets/santa-tracker-icons.zip) from this repository or from the mission Files section.
 2. Import the ZIP **without extracting or repacking it**, using the client's iconset workflow (e.g. ATAK Import Manager, WinTAK Iconset Manager, CloudTAK Iconsets).
 3. Run the tracker with `--icon-mode iconset`.
+
+If you installed an earlier iconset containing the larger sprites, remove it and re-import the updated ZIP before testing. The iconset UUID and paths are unchanged, so a cached installation may still show the old offset.
 
 The ZIP includes `iconset.xml` at its root and six PNGs in the `Santa/` group, with stable UUID `fda050be-1a73-5029-85f3-6369641e3765`.
 

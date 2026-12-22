@@ -87,6 +87,7 @@ class IconTests(unittest.TestCase):
             manifest = ET.fromstring(package.read("iconset.xml"))
             self.assertEqual(manifest.get("uid"), tracker.ICONSET_UID)
             self.assertEqual(manifest.get("defaultGroup"), tracker.ICONSET_GROUP)
+            self.assertEqual(manifest.get("skipResize"), "true")
             self.assertEqual({e.get("name") for e in manifest.findall("icon")}, set(tracker.icon_artwork()))
             for name in package.namelist():
                 self.assertEqual(package.read(name), shipped.read(name))
@@ -95,6 +96,32 @@ class IconTests(unittest.TestCase):
                 uid, entry = path.split("/", 1)
                 self.assertEqual(uid, tracker.ICONSET_UID)
                 self.assertEqual(package.read(entry), decode_icon(tracker.custom_icon_path(filename, "base64")))
+
+    def test_every_render_sprite_is_32x32_transparent_rgba(self):
+        self.assertEqual(set(tracker.render_icon_artwork()), set(tracker.icon_artwork()))
+        for filename in tracker.icon_artwork():
+            with self.subTest(filename=filename):
+                png = decode_icon(tracker.custom_icon_path(filename, "base64"))
+                self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+                self.assertEqual(struct.unpack("!2I", png[16:24]), (32, 32))
+                self.assertEqual(png[25], 6)
+        self.assertEqual(tracker.render_icon_artwork()["present.png"], tracker.PRESENT_ICON)
+
+    def test_render_sprite_alpha_bounds_are_centered(self):
+        # Pillow is only needed for this artwork-specific regression check.
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Install Pillow to verify the PNG alpha bounds")
+        for filename in tracker.icon_artwork():
+            with self.subTest(filename=filename):
+                png = decode_icon(tracker.custom_icon_path(filename, "base64"))
+                alpha = Image.open(io.BytesIO(png)).getchannel("A")
+                self.assertEqual(alpha.getextrema(), (0, 255))
+                for mask in (alpha, alpha.point(lambda a: 255 if a >= 128 else 0)):
+                    left, top, right, bottom = mask.getbbox()
+                    self.assertLessEqual(abs((left + right) / 2 - 16), 1)
+                    self.assertLessEqual(abs((top + bottom) / 2 - 16), 1)
 
     def test_live_iconset_all_directions_and_delivery(self):
         for bearing, direction in [(0, "north"), (90, "east"), (180, "south"), (270, "west"), (None, "south")]:
@@ -149,7 +176,9 @@ class IconTests(unittest.TestCase):
                                    (135, "S"), (224.9, "S"), (225, "W"), (314.9, "W"),
                                    (315, "N"), (360, "N"), (-90, "W")]:
             with self.subTest(degrees=degrees):
-                self.assertEqual(tracker.santa_icon_for_bearing(degrees), getattr(tracker, "SANTA_ICON_" + direction))
+                filename = {"N": "north", "S": "south", "E": "east", "W": "west"}[direction]
+                self.assertEqual(tracker.santa_icon_for_bearing(degrees),
+                                 tracker.render_icon_artwork()[f"santa-{filename}.png"])
         self.assertEqual(tracker.tak_icon_b64(" +/8=\n"), "-_8")
 
     def test_present_icon_is_transparent_rgba_png(self):
@@ -217,7 +246,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertLess(departure.get("start"), departure.get("time"))
         self.assertEqual(departure.find("detail/color").get("argb"), "-1")
         self.assertEqual(departure.find("detail/usericon").get("iconsetpath"),
-                         "base64://" + tracker.tak_icon_b64(tracker.PRESENT_ICON))
+                         tracker.custom_icon_path("present.png", "base64"))
         self.assertIn("Status: Delivery Complete", departure.findtext("detail/remarks"))
         self.assertIn("Presents delivered here: 100", departure.findtext("detail/remarks"))
         with self.assertRaises(ValueError):
@@ -401,7 +430,7 @@ class MissionPublisherTests(unittest.TestCase):
         self.assertEqual(event.get("uid"), self.scoped_uid(finished[0]))
         self.assertIn("Status: Delivery Complete", event.findtext("detail/remarks"))
         self.assertEqual(event.find("detail/usericon").get("iconsetpath"),
-                         "base64://" + tracker.tak_icon_b64(tracker.PRESENT_ICON))
+                         tracker.custom_icon_path("present.png", "base64"))
         self.session.put.assert_called_once()
         root = ET.Element("events")
         root.append(event)
@@ -860,7 +889,7 @@ class LiveTests(unittest.TestCase):
             events = self.run_tick(minute, mission)
             self.assertEqual(events[0].get("uid"), tracker.SANTA_UUID)
             self.assertEqual(events[0].find("detail/usericon").get("iconsetpath"),
-                             "base64://" + tracker.tak_icon_b64(tracker.SANTA_ICON_S))
+                             tracker.custom_icon_path("santa-south.png", "base64"))
             self.assertEqual([e.find("detail/link").get("uid") for e in events[1:]],
                              [tracker.RB_UUID, tracker.NEXT_UUID])
             if minute < 0:
@@ -873,7 +902,7 @@ class LiveTests(unittest.TestCase):
         for minutes in (3, 3.5):
             events = self.run_tick(minutes)
             self.assertEqual(events[0].find("detail/usericon").get("iconsetpath"),
-                             "base64://" + tracker.tak_icon_b64(tracker.SANTA_ICON_E))
+                             tracker.custom_icon_path("santa-east.png", "base64"))
             self.assertIsNone(events[0].find("detail/color"))
             self.assertEqual(events[0].find("detail/__group").attrib, {"role": "Santa Claus", "name": "Red"})
             self.assertFalse(events[1].find("detail/usericon").get("iconsetpath").startswith("base64://"))
@@ -904,7 +933,7 @@ class LiveTests(unittest.TestCase):
         for events in (arrived, during):
             self.assertEqual(events[0].get("uid"), tracker.SANTA_UUID)
             self.assertEqual(events[0].find("detail/usericon").get("iconsetpath"),
-                             "base64://" + tracker.tak_icon_b64(tracker.DELIVERING_ICON))
+                             tracker.custom_icon_path("santa-delivering.png", "base64"))
             self.assertIsNone(events[0].find("detail/color"))
             self.assertEqual(events[1].find("detail/color").get("argb"), "-256")
             self.assertEqual(events[1].find("point").attrib, approaching[1].find("point").attrib)
@@ -915,7 +944,7 @@ class LiveTests(unittest.TestCase):
         departed = self.run_tick(3, mission, state=state)
         self.assertEqual([e.get("uid") for e in departed], [tracker.SANTA_UUID, tracker.NEXT_UUID, tracker.RB_UUID])
         self.assertEqual(departed[0].find("detail/usericon").get("iconsetpath"),
-                         "base64://" + tracker.tak_icon_b64(tracker.SANTA_ICON_E))
+                         tracker.custom_icon_path("santa-east.png", "base64"))
         self.assertEqual(departed[1].find("detail/color").get("argb"), "-65536")
         self.assertNotEqual(departed[1].find("point").get("lat"), arrived[1].find("point").get("lat"))
         finished = mission.sync.call_args.args[0][0]
@@ -927,7 +956,7 @@ class LiveTests(unittest.TestCase):
         mission = Mock()
         events = self.run_tick(4.5, mission)
         self.assertEqual(events[0].find("detail/usericon").get("iconsetpath"),
-                         "base64://" + tracker.tak_icon_b64(tracker.DELIVERING_ICON))
+                         tracker.custom_icon_path("santa-delivering.png", "base64"))
         self.assertEqual(events[1].find("point").get("lat"), "42.000000")
         self.assertEqual(events[1].find("detail/color").get("argb"), "-256")
         self.assertEqual(events[2].find("detail/link").get("uid"), tracker.RB_UUID)
@@ -936,7 +965,7 @@ class LiveTests(unittest.TestCase):
     def test_live_delivery_sprite_works_without_mission(self):
         events = self.run_tick(2.5)
         self.assertEqual(events[0].find("detail/usericon").get("iconsetpath"),
-                         "base64://" + tracker.tak_icon_b64(tracker.DELIVERING_ICON))
+                         tracker.custom_icon_path("santa-delivering.png", "base64"))
         self.assertEqual(events[1].find("detail/color").get("argb"), "-256")
 
     def test_error_does_not_leak_history_and_offset_matches(self):
